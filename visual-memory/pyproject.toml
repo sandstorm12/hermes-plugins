@@ -1,0 +1,8 @@
+[project]
+name = "hermes-visual-memory"
+version = "0.1.0"
+description = "Visual memory plugin for Hermes Agent: remember images, people, places, objects and scenes."
+requires-python = ">=3.11"
+dependencies = [
+    "onnxruntime>=1.20,<2",
+]

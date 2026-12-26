@@ -1,0 +1,675 @@
+"""Visual memory core: remember, search, entities, faces, tags."""
+from __future__ import annotations
+
+import json
+import re
+import time
+from pathlib import Path
+
+from . import faces as faces_mod
+from . import library, runtime, store, tagging
+
+# ── reading ─────────────────────────────────────────────────────────────────
+
+
+def _place_name(conn, place_id) -> str:
+    if place_id is None:
+        return ""
+    row = conn.execute("SELECT name FROM places WHERE id=?", (place_id,)).fetchone()
+    return row["name"] if row else ""
+
+
+def image_record(conn, services, image_id: int) -> dict | None:
+    row = conn.execute("SELECT * FROM images WHERE id=?", (image_id,)).fetchone()
+    if row is None:
+        return None
+    people = [
+        r["name"]
+        for r in conn.execute(
+            "SELECT p.name FROM image_people ip JOIN people p ON p.id = ip.person_id"
+            " WHERE ip.image_id=? ORDER BY p.name",
+            (image_id,),
+        )
+    ]
+    activity = [
+        r["value"] for r in conn.execute(
+            "SELECT value FROM image_tags WHERE image_id=? AND kind='activity' ORDER BY value", (image_id,)
+        )
+    ]
+    mood = [
+        {"value": r["value"], "confidence": r["confidence"]}
+        for r in conn.execute(
+            "SELECT value, confidence FROM image_tags WHERE image_id=? AND kind='mood' ORDER BY value", (image_id,)
+        )
+    ]
+    tags = [
+        r["value"] for r in conn.execute(
+            "SELECT value FROM image_tags WHERE image_id=? AND kind='tag' ORDER BY value", (image_id,)
+        )
+    ]
+    objects = []
+    for r in conn.execute(
+        "SELECT os.label AS label, o.name AS name, os.where_text AS where_text, os.box AS box,"
+        " os.confidence AS confidence FROM object_sightings os JOIN objects o ON o.id = os.object_id"
+        " WHERE os.image_id=? ORDER BY os.id",
+        (image_id,),
+    ):
+        box = None
+        if r["box"]:
+            try:
+                box = json.loads(r["box"])
+            except ValueError:
+                box = None
+        objects.append({"name": r["name"], "where": r["where_text"], "box": box, "confidence": r["confidence"]})
+    face_rows = []
+    for r in conn.execute(
+        "SELECT f.id, f.bbox, f.score, f.person_id, p.name AS person FROM faces f"
+        " LEFT JOIN people p ON p.id = f.person_id WHERE f.image_id=? ORDER BY f.face_index",
+        (image_id,),
+    ):
+        try:
+            bbox = json.loads(r["bbox"])
+        except (TypeError, ValueError):
+            bbox = []
+        face_rows.append(
+            {"face_id": r["id"], "person": r["person"], "person_id": r["person_id"],
+             "score": round(float(r["score"]), 3), "bbox": bbox}
+        )
+    return {
+        "id": row["id"],
+        "when": store.fmt_time(row["taken_at"] or row["added_at"]),
+        "taken_at": row["taken_at"],
+        "source": row["source"],
+        "caption": row["caption"],
+        "note": row["note"],
+        "people": people,
+        "place": _place_name(conn, row["place_id"]),
+        "activity": activity,
+        "mood": mood,
+        "tags": tags,
+        "objects": objects,
+        "faces": face_rows,
+        "path": str(runtime.abs_path(services, row["path"])),
+        "thumb": str(runtime.abs_path(services, row["thumb"])) if row["thumb"] else "",
+        "tag_state": row["tag_state"],
+        "tag_error": row["tag_error"],
+        "sha256": row["sha256"],
+    }
+
+
+# ── writing helpers ─────────────────────────────────────────────────────────
+
+def _apply_people(conn, image_id: int, names) -> None:
+    for raw in names or []:
+        name = str(raw).strip()
+        if not name:
+            continue
+        pid = store.resolve_person(conn, name, create=True)
+        if pid is not None:
+            conn.execute("INSERT OR IGNORE INTO image_people(image_id, person_id) VALUES (?, ?)", (image_id, pid))
+
+
+def _apply_object(conn, image_id: int, obj) -> None:
+    if isinstance(obj, dict):
+        name = obj.get("name") or obj.get("label") or ""
+        where = obj.get("where") or obj.get("where_text") or ""
+        box = obj.get("box")
+        confidence = obj.get("confidence")
+    else:
+        name, where, box, confidence = str(obj), "", None, None
+    if str(name).strip():
+        store.remember_object(conn, image_id, str(name), str(where), box, confidence)
+
+
+def _face_refs(conn) -> list[tuple[int, object]]:
+    refs = []
+    for row in conn.execute("SELECT person_id, embedding FROM faces WHERE person_id IS NOT NULL AND embedding IS NOT NULL"):
+        vec = faces_mod.blob_to_embedding(row["embedding"])
+        if vec is not None:
+            refs.append((int(row["person_id"]), vec))
+    return refs
+
+
+def _run_faces(conn, settings: runtime.Settings, data_dir: Path, image_id: int, stored: Path) -> tuple[list[dict], str]:
+    """Detect + match faces; returns (results, status) with status ok|off|no_models|error."""
+    if not settings.face_recognition:
+        return [], "off"
+    engine = faces_mod.get_engine(data_dir / "models")
+    if engine is None:
+        return [], "no_models"
+    try:
+        rgb = library.rgb_array(stored)
+        detections = engine.analyze(rgb)
+    except Exception as exc:  # a bad image must not fail the whole remember
+        return [], f"error: {exc}"
+    refs = _face_refs(conn)
+    results = []
+    seen: set[int] = set()
+    for index, det in enumerate(detections):
+        match = faces_mod.best_match(det["embedding"], refs, settings.face_threshold)
+        person_id = match[0] if match else None
+        if person_id is None and not settings.store_unknown_faces:
+            continue
+        cur = conn.execute(
+            "INSERT INTO faces(image_id, face_index, bbox, score, embedding, person_id, model)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                image_id,
+                index,
+                json.dumps(det["bbox"]),
+                float(det["score"]),
+                faces_mod.embedding_to_blob(det["embedding"]),
+                person_id,
+                faces_mod.MODEL_NAME,
+            ),
+        )
+        face_id = int(cur.lastrowid)
+        person_name = ""
+        if person_id is not None:
+            conn.execute("INSERT OR IGNORE INTO image_people(image_id, person_id) VALUES (?, ?)", (image_id, person_id))
+            row = conn.execute("SELECT name FROM people WHERE id=?", (person_id,)).fetchone()
+            person_name = row["name"] if row else ""
+            if person_id not in seen:
+                seen.add(person_id)
+        results.append(
+            {"face_id": face_id, "person": person_name or None,
+             "score": round(match[1], 3) if match else None, "bbox": det["bbox"]}
+        )
+    return results, "ok"
+
+
+def remember_image(
+    services,
+    path: str,
+    *,
+    source: str = "manual",
+    note: str = "",
+    place: str = "",
+    people=None,
+    taken_at: str = "",
+    caption: str = "",
+    objects=None,
+    activity: str = "",
+    mood: str = "",
+    tags=None,
+    mood_confidence: float | None = None,
+    skip_tagging: bool = False,
+) -> dict:
+    """Store an image (copy + dedupe), apply faces/people/place/tags and queue tagging."""
+    settings = runtime.settings_of(services)
+    data_dir = runtime.data_dir(services)
+    src = Path(str(path)).expanduser()
+    if not src.is_file():
+        raise ValueError(f"no such image file: {path}")
+    sha = library.sha256_file(src)
+    conn = runtime.db(services)
+    try:
+        existing = conn.execute("SELECT id FROM images WHERE sha256=?", (sha,)).fetchone()
+        if existing is not None:
+            image_id = int(existing["id"])
+            with conn:
+                if note:
+                    conn.execute("UPDATE images SET note=? WHERE id=?", (note.strip(), image_id))
+                if place:
+                    pid = store.resolve_place(conn, place, create=True)
+                    conn.execute("UPDATE images SET place_id=? WHERE id=?", (pid, image_id))
+                _apply_people(conn, image_id, people or [])
+                for raw in tags or []:
+                    tag = tagging.normalize_tag(raw)
+                    if tag:
+                        store.add_tag(conn, image_id, "tag", tag, source="agent")
+                store.rebuild_fts(conn, image_id)
+            record = image_record(conn, services, image_id) or {}
+            record["duplicate"] = True
+            return record
+
+        info = library.inspect(src)
+        taken = store.parse_time(taken_at) if taken_at else info["taken_at"]
+        rel = library.copy_into(data_dir, src, sha, info["ext"])
+        thumb = library.make_thumb(data_dir, data_dir / rel, sha)
+        added = time.time()
+        has_semantics = bool(caption or activity or mood or tags or objects)
+        if skip_tagging:
+            tag_state = "skipped"
+        elif has_semantics:
+            tag_state = "tagged"
+        elif settings.auto_tag:
+            tag_state = "pending"
+        else:
+            tag_state = "skipped"
+        with conn:
+            place_id = store.resolve_place(conn, place, create=True) if place else None
+            lat = info["lat"] if settings.geo else None
+            lon = info["lon"] if settings.geo else None
+            cur = conn.execute(
+                "INSERT INTO images(sha256, path, thumb, source, source_path, added_at, taken_at,"
+                " width, height, caption, note, place_id, lat, lon, tag_state)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    sha, rel, thumb, source, str(src), added, taken,
+                    info["width"], info["height"], " ".join(str(caption or "").split()), note.strip(),
+                    place_id, lat, lon, tag_state,
+                ),
+            )
+            image_id = int(cur.lastrowid)
+            for obj in objects or []:
+                _apply_object(conn, image_id, obj)
+            if caption or activity or mood or tags:
+                data = {
+                    "caption": caption,
+                    "activity": activity,
+                    "mood": mood,
+                    "mood_confidence": mood_confidence,
+                    "tags": tags or [],
+                }
+                tagging.apply_tagging(conn, image_id, data, source="agent")
+            _apply_people(conn, image_id, people or [])
+            face_results, face_status = _run_faces(conn, settings, data_dir, image_id, data_dir / rel)
+            store.rebuild_fts(conn, image_id)
+        record = image_record(conn, services, image_id) or {}
+        record["duplicate"] = False
+        record["face_status"] = face_status
+        record["faces_found"] = face_results
+        record["pending_tagging"] = tag_state == "pending"
+        return record
+    finally:
+        conn.close()
+
+
+# ── search ──────────────────────────────────────────────────────────────────
+
+def fts_expr(query: str, tag: str = "") -> str:
+    tokens = re.findall(r"\w+", (query or "").lower())
+    expr = " AND ".join('"' + t.replace('"', '""') + '"' for t in tokens)
+    tag_tokens = re.findall(r"\w+", (tag or "").lower())
+    if tag_tokens:
+        sub = " AND ".join(f'tags : "{t}"' for t in tag_tokens)
+        expr = f"({expr}) AND ({sub})" if expr else sub
+    return expr
+
+
+def _empty_hits() -> dict:
+    return {"count": 0, "hits": []}
+
+
+def search_images(
+    services,
+    query: str = "",
+    person: str = "",
+    place: str = "",
+    activity: str = "",
+    mood: str = "",
+    tag: str = "",
+    since: str = "",
+    before: str = "",
+    limit: int = 8,
+) -> dict:
+    conn = runtime.db(services)
+    try:
+        limit = max(1, min(50, int(limit or 8)))
+        joins = ""
+        where: list[str] = []
+        params: list[object] = []
+        expr = fts_expr(query, tag)
+        if expr:
+            joins += " JOIN images_fts ON images_fts.rowid = images.id"
+            where.append("images_fts MATCH ?")
+            params.append(expr)
+        if person:
+            pid = store.resolve_person(conn, person, create=False)
+            if pid is None:
+                return _empty_hits()
+            joins += " JOIN image_people ip ON ip.image_id = images.id"
+            where.append("ip.person_id = ?")
+            params.append(pid)
+        if place:
+            pids = store.place_ids_for(conn, place)
+            if not pids:
+                return _empty_hits()
+            where.append("images.place_id IN (%s)" % ",".join("?" * len(pids)))
+            params.extend(pids)
+        if activity:
+            where.append(
+                "EXISTS (SELECT 1 FROM image_tags t WHERE t.image_id=images.id AND t.kind='activity' AND t.value=?)"
+            )
+            params.append(store.norm_token(activity))
+        if mood:
+            where.append(
+                "EXISTS (SELECT 1 FROM image_tags t WHERE t.image_id=images.id AND t.kind='mood' AND t.value=?)"
+            )
+            params.append(store.norm_token(mood))
+        if since:
+            t = store.parse_time(since)
+            if t is not None:
+                where.append("COALESCE(images.taken_at, images.added_at) >= ?")
+                params.append(t)
+        if before:
+            t = store.parse_time(before)
+            if t is not None:
+                where.append("COALESCE(images.taken_at, images.added_at) <= ?")
+                params.append(t)
+        sql = "SELECT DISTINCT images.id AS id FROM images"
+        if joins:
+            sql += joins
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY COALESCE(images.taken_at, images.added_at) DESC, images.id DESC LIMIT ?"
+        params.append(limit)
+        ids = [int(r["id"]) for r in conn.execute(sql, params)]
+        hits = [image_record(conn, services, i) for i in ids]
+        return {"count": len([h for h in hits if h]), "hits": [h for h in hits if h]}
+    finally:
+        conn.close()
+
+
+def last_seen(services, object_name: str, place: str = "", before: str = "", limit: int = 3) -> dict:
+    conn = runtime.db(services)
+    try:
+        ids = store.object_ids_for(conn, object_name)
+        if not ids:
+            return {"object": object_name, **(_empty_hits())}
+        limit = max(1, min(20, int(limit or 3)))
+        where = ["os.object_id IN (%s)" % ",".join("?" * len(ids))]
+        params: list[object] = list(ids)
+        if place:
+            pids = store.place_ids_for(conn, place)
+            if not pids:
+                return {"object": object_name, **_empty_hits()}
+            where.append("images.place_id IN (%s)" % ",".join("?" * len(pids)))
+            params.extend(pids)
+        if before:
+            t = store.parse_time(before)
+            if t is not None:
+                where.append("COALESCE(images.taken_at, images.added_at) <= ?")
+                params.append(t)
+        params.append(limit)
+        rows = conn.execute(
+            "SELECT os.image_id AS image_id, os.label AS label, os.where_text AS where_text,"
+            " os.box AS box, images.path AS path, images.taken_at AS taken_at, images.added_at AS added_at,"
+            " images.caption AS caption, images.place_id AS place_id"
+            " FROM object_sightings os JOIN images ON images.id = os.image_id"
+            " WHERE " + " AND ".join(where) +
+            " ORDER BY COALESCE(images.taken_at, images.added_at) DESC, os.id DESC LIMIT ?",
+            params,
+        ).fetchall()
+        hits = []
+        for r in rows:
+            hits.append(
+                {
+                    "image_id": r["image_id"],
+                    "when": store.fmt_time(r["taken_at"] or r["added_at"]),
+                    "object": r["label"],
+                    "where": r["where_text"],
+                    "place": _place_name(conn, r["place_id"]),
+                    "caption": r["caption"],
+                    "path": str(runtime.abs_path(services, r["path"])),
+                }
+            )
+        return {"object": object_name, "count": len(hits), "hits": hits}
+    finally:
+        conn.close()
+
+
+# ── entities ────────────────────────────────────────────────────────────────
+
+def name_face(services, image_id: int, name: str, face_id: int | None = None) -> dict:
+    name = str(name or "").strip()
+    if not name:
+        raise ValueError("name is required")
+    conn = runtime.db(services)
+    try:
+        row = conn.execute("SELECT id FROM images WHERE id=?", (int(image_id),)).fetchone()
+        if row is None:
+            raise ValueError(f"no image with id {image_id}")
+        if face_id is None:
+            rows = conn.execute(
+                "SELECT id, person_id FROM faces WHERE image_id=? ORDER BY face_index", (int(image_id),)
+            ).fetchall()
+            if not rows:
+                raise ValueError("this image has no detected faces")
+            unnamed = [r for r in rows if r["person_id"] is None]
+            face = (unnamed or rows)[0]
+        else:
+            face = conn.execute(
+                "SELECT id, person_id FROM faces WHERE id=? AND image_id=?", (int(face_id), int(image_id))
+            ).fetchone()
+            if face is None:
+                raise ValueError(f"no face {face_id} on image {image_id}")
+        with conn:
+            pid = store.resolve_person(conn, name, create=True)
+            conn.execute("UPDATE faces SET person_id=? WHERE id=?", (pid, face["id"]))
+            conn.execute("INSERT OR IGNORE INTO image_people(image_id, person_id) VALUES (?, ?)", (int(image_id), pid))
+            store.rebuild_fts(conn, int(image_id))
+        record = image_record(conn, services, int(image_id)) or {}
+        return {"image_id": int(image_id), "face_id": face["id"], "person_id": pid, "person": name, "record": record}
+    finally:
+        conn.close()
+
+
+def tag_image(
+    services,
+    image_id: int,
+    *,
+    activity: str = "",
+    mood: str = "",
+    mood_confidence: float | None = None,
+    tags_add=None,
+    tags_remove=None,
+    place: str = "",
+    people_add=None,
+    note: str | None = None,
+) -> dict:
+    conn = runtime.db(services)
+    try:
+        row = conn.execute("SELECT id FROM images WHERE id=?", (int(image_id),)).fetchone()
+        if row is None:
+            raise ValueError(f"no image with id {image_id}")
+        with conn:
+            if activity:
+                conn.execute("DELETE FROM image_tags WHERE image_id=? AND kind='activity'", (int(image_id),))
+                act = tagging.normalize_activity(activity)
+                if act != "unknown":
+                    store.add_tag(conn, int(image_id), "activity", act, source="manual")
+            if mood:
+                conn.execute("DELETE FROM image_tags WHERE image_id=? AND kind='mood'", (int(image_id),))
+                mo = tagging.normalize_mood(mood)
+                if mo != "unknown":
+                    store.add_tag(conn, int(image_id), "mood", mo,
+                                  confidence=tagging.normalize_confidence(mood_confidence), source="manual")
+            for raw in tags_add or []:
+                tag = tagging.normalize_tag(raw)
+                if tag:
+                    store.add_tag(conn, int(image_id), "tag", tag, source="manual")
+            for raw in tags_remove or []:
+                conn.execute(
+                    "DELETE FROM image_tags WHERE image_id=? AND kind='tag' AND value=?",
+                    (int(image_id), tagging.normalize_tag(raw)),
+                )
+            if place:
+                pid = store.resolve_place(conn, place, create=True)
+                conn.execute("UPDATE images SET place_id=? WHERE id=?", (pid, int(image_id)))
+            _apply_people(conn, int(image_id), people_add or [])
+            if note is not None:
+                conn.execute("UPDATE images SET note=? WHERE id=?", (str(note).strip(), int(image_id)))
+            store.rebuild_fts(conn, int(image_id))
+        return {"image_id": int(image_id), "record": image_record(conn, services, int(image_id)) or {}}
+    finally:
+        conn.close()
+
+
+def _person_row(conn, row) -> dict:
+    pid = int(row["id"])
+    refs = conn.execute("SELECT COUNT(*) AS c FROM faces WHERE person_id=?", (pid,)).fetchone()["c"]
+    images = conn.execute("SELECT COUNT(*) AS c FROM image_people WHERE person_id=?", (pid,)).fetchone()["c"]
+    return {"id": pid, "name": row["name"], "aliases": row["aliases"], "description": row["description"],
+            "face_refs": refs, "images": images}
+
+
+def person_cmd(services, action: str = "list", name: str = "", photo: str = "", description: str = "") -> dict:
+    action = (action or "list").strip().lower()
+    settings = runtime.settings_of(services)
+    conn = runtime.db(services)
+    try:
+        if action == "list":
+            rows = conn.execute("SELECT * FROM people ORDER BY name").fetchall()
+            return {"count": len(rows), "people": [_person_row(conn, r) for r in rows]}
+        if not str(name).strip():
+            raise ValueError("name is required for this action")
+        if action == "get":
+            pid = store.resolve_person(conn, name, create=False)
+            if pid is None:
+                raise ValueError(f"no person named {name!r}")
+            row = conn.execute("SELECT * FROM people WHERE id=?", (pid,)).fetchone()
+            out = _person_row(conn, row)
+            imgs = [
+                {"id": r["id"], "when": store.fmt_time(r["taken_at"] or r["added_at"]), "caption": r["caption"],
+                 "path": str(runtime.abs_path(services, r["path"]))}
+                for r in conn.execute(
+                    "SELECT images.* FROM image_people ip JOIN images ON images.id = ip.image_id"
+                    " WHERE ip.person_id=? ORDER BY COALESCE(taken_at, added_at) DESC LIMIT 20", (pid,)
+                )
+            ]
+            out["recent_images"] = imgs
+            return out
+        if action == "add":
+            pid = store.resolve_person(conn, name, create=True)
+            with conn:
+                if description:
+                    conn.execute("UPDATE people SET description=? WHERE id=?", (description.strip(), pid))
+            out = {"person_id": pid, "name": name.strip(), "description": description.strip()}
+            if photo:
+                info = remember_image(services, photo, source="reference", note=f"reference photo for {name}",
+                                      skip_tagging=True)
+                image_id = info["id"]
+                conn2 = runtime.db(services)
+                try:
+                    with conn2:
+                        faces_rows = conn2.execute(
+                            "SELECT id, bbox, score FROM faces WHERE image_id=? ORDER BY score DESC", (image_id,)
+                        ).fetchall()
+                        if not faces_rows:
+                            raise ValueError(
+                                "no face was found in that photo"
+                                + ("" if settings.face_recognition else " (face_recognition is off)")
+                                + ("" if faces_mod.models_ready(runtime.data_dir(services) / "models")
+                                   else f"; run `{services.cli_prefix} visual-memory fetch-models` first")
+                            )
+                        face = faces_rows[0]
+                        conn2.execute("UPDATE faces SET person_id=? WHERE id=?", (pid, face["id"]))
+                        conn2.execute("INSERT OR IGNORE INTO image_people(image_id, person_id) VALUES (?, ?)",
+                                      (image_id, pid))
+                        store.rebuild_fts(conn2, image_id)
+                    out["reference_image_id"] = image_id
+                    out["reference_face_id"] = face["id"]
+                finally:
+                    conn2.close()
+            return out
+        raise ValueError(f"unknown action {action!r} (list, add, get)")
+    finally:
+        conn.close()
+
+
+def _place_row(conn, row) -> dict:
+    pid = int(row["id"])
+    if row["parent_id"] is not None:
+        pr = conn.execute("SELECT name FROM places WHERE id=?", (row["parent_id"],)).fetchone()
+        parent = pr["name"] if pr else ""
+    else:
+        parent = ""
+    images = conn.execute("SELECT COUNT(*) AS c FROM images WHERE place_id=?", (pid,)).fetchone()["c"]
+    return {"id": pid, "name": row["name"], "aliases": row["aliases"], "kind": row["kind"], "parent": parent,
+            "lat": row["lat"], "lon": row["lon"], "radius_m": row["radius_m"],
+            "description": row["description"], "images": images}
+
+
+def place_cmd(
+    services,
+    action: str = "list",
+    name: str = "",
+    kind: str = "room",
+    parent: str = "",
+    lat: float | None = None,
+    lon: float | None = None,
+    radius_m: float | None = None,
+    description: str = "",
+) -> dict:
+    action = (action or "list").strip().lower()
+    conn = runtime.db(services)
+    try:
+        if action == "list":
+            rows = conn.execute("SELECT * FROM places ORDER BY kind, name").fetchall()
+            return {"count": len(rows), "places": [_place_row(conn, r) for r in rows]}
+        if not str(name).strip():
+            raise ValueError("name is required for this action")
+        if action == "get":
+            pid = store.resolve_place(conn, name, create=False)
+            if pid is None:
+                raise ValueError(f"no place named {name!r}")
+            row = conn.execute("SELECT * FROM places WHERE id=?", (pid,)).fetchone()
+            out = _place_row(conn, row)
+            out["recent_images"] = [
+                {"id": r["id"], "when": store.fmt_time(r["taken_at"] or r["added_at"]), "caption": r["caption"],
+                 "path": str(runtime.abs_path(services, r["path"]))}
+                for r in conn.execute(
+                    "SELECT * FROM images WHERE place_id=? ORDER BY COALESCE(taken_at, added_at) DESC LIMIT 20", (pid,)
+                )
+            ]
+            return out
+        if action == "add":
+            pid = store.resolve_place(conn, name, create=False)
+            parent_id = store.resolve_place(conn, parent, create=True) if parent else None
+            with conn:
+                if pid is None:
+                    pid = store.resolve_place(conn, name, create=True, kind=kind or "room", parent_id=parent_id,
+                                              lat=lat, lon=lon, radius_m=radius_m, description=description.strip())
+                else:
+                    fields, vals = [], []
+                    if kind:
+                        fields.append("kind=?"); vals.append(kind)
+                    if parent_id is not None:
+                        fields.append("parent_id=?"); vals.append(parent_id)
+                    if lat is not None:
+                        fields.append("lat=?"); vals.append(lat)
+                    if lon is not None:
+                        fields.append("lon=?"); vals.append(lon)
+                    if radius_m is not None:
+                        fields.append("radius_m=?"); vals.append(radius_m)
+                    if description:
+                        fields.append("description=?"); vals.append(description.strip())
+                    if fields:
+                        vals.append(pid)
+                        conn.execute("UPDATE places SET " + ", ".join(fields) + " WHERE id=?", vals)
+            row = conn.execute("SELECT * FROM places WHERE id=?", (pid,)).fetchone()
+            return _place_row(conn, row)
+        raise ValueError(f"unknown action {action!r} (list, add, get)")
+    finally:
+        conn.close()
+
+
+# ── status ──────────────────────────────────────────────────────────────────
+
+def status(services) -> dict:
+    settings = runtime.settings_of(services)
+    data_dir = runtime.data_dir(services)
+    conn = runtime.db(services)
+    try:
+        count = lambda table: conn.execute(f"SELECT COUNT(*) AS c FROM {table}").fetchone()["c"]  # noqa: E731
+        pending = conn.execute("SELECT COUNT(*) AS c FROM images WHERE tag_state='pending'").fetchone()["c"]
+        unnamed = conn.execute("SELECT COUNT(*) AS c FROM faces WHERE person_id IS NULL").fetchone()["c"]
+        out = {
+            "data_dir": str(data_dir),
+            "images": count("images"),
+            "people": count("people"),
+            "places": count("places"),
+            "objects": count("objects"),
+            "faces": count("faces"),
+            "unnamed_faces": unnamed,
+            "pending_tags": pending,
+            "models_ready": faces_mod.models_ready(data_dir / "models"),
+            "scan_dirs": settings.scan_dirs,
+            "auto_tag": settings.auto_tag,
+            "face_recognition": settings.face_recognition,
+        }
+    finally:
+        conn.close()
+    return out

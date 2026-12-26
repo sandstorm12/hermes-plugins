@@ -1,0 +1,35 @@
+name: visual-memory
+version: 0.1.0
+description: "Visual memory — remember images with the people, places, objects and scenes in them, and recall them later (local face recognition, main-model tagging)."
+author: sandstorm12
+license: MIT
+homepage: https://github.com/sandstorm12/hermes-plugins/tree/main/visual-memory
+manifest_version: 2
+api_version: 1
+requires_hermes: ">=1.1.0"
+platforms: [linux, macos, windows]
+tags: [visual-memory, images, photos, people, faces, places, objects]
+python_dependencies:
+  - "onnxruntime>=1.20,<2"
+config_schema:
+  scan_dirs: {type: list, default: [], description: "Directories scanned for new images (e.g. a photo folder)"}
+  scan_recursive: {type: bool, default: true, description: "Recurse into subdirectories of scan_dirs"}
+  face_recognition: {type: bool, default: true, description: "Run local face detection and recognition (needs the face models)"}
+  face_threshold: {type: float, default: 0.45, description: "Cosine similarity needed to match a face to a person"}
+  store_unknown_faces: {type: bool, default: true, description: "Keep unmatched faces, unnamed, for later naming"}
+  auto_tag: {type: bool, default: true, description: "Tag new images in the background with the main model"}
+  tag_max_per_min: {type: float, default: 2.0, description: "Most tagging calls per minute"}
+  tag_image_max_px: {type: int, default: 768, description: "Largest image side sent to the model for tagging"}
+  geo: {type: bool, default: true, description: "Store EXIF GPS coordinates"}
+provides_tools:
+  - visual_last_seen
+  - visual_name_face
+  - visual_person
+  - visual_place
+  - visual_remember
+  - visual_search
+  - visual_show
+  - visual_tag
+provides_hooks:
+  - pre_llm_call
+  - pre_tool_call
