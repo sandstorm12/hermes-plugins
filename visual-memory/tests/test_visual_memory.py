@@ -296,3 +296,33 @@ def test_summary_timeline_and_semantic_merge(tmp_path):
             assert any(h["id"] == rec["id"] for h in hit["hits"]), hit
 
     asyncio.run(scenario())
+
+
+def test_tight_crop_detection_retries_on_padding(tmp_path):
+    import importlib
+
+    import numpy as np
+
+    _load()
+    vm_faces = importlib.import_module("visual_memory_under_test.faces")
+    engine = object.__new__(vm_faces.FaceEngine)
+    shapes = []
+
+    def fake_detect(rgb, threshold=0.5):
+        shapes.append(rgb.shape[:2])
+        if len(shapes) == 1:
+            return []
+        return [{
+            "bbox": [50.0, 60.0, 70.0, 80.0],
+            "kps": np.array([52, 62, 54, 64, 56, 66, 58, 68, 60, 70], dtype=np.float32),
+            "score": 0.9,
+        }]
+
+    engine._detect_once = fake_detect
+    dets = engine.detect(np.zeros((100, 80, 3), dtype=np.uint8))
+    pad = max(16, int(0.4 * 100))
+    assert len(shapes) == 2 and shapes[1] == (100 + 2 * pad, 80 + 2 * pad)
+    assert len(dets) == 1
+    assert dets[0]["bbox"] == [50.0 - pad, 60.0 - pad, 70.0 - pad, 80.0 - pad]
+    assert float(dets[0]["kps"][0]) == 52 - pad
+    assert dets[0]["score"] == 0.9
