@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 import time
 from pathlib import Path
 
@@ -106,19 +107,7 @@ def _apply_people(conn, image_id: int, names) -> None:
             continue
         pid = store.resolve_person(conn, name, create=True)
         if pid is not None:
-            conn.execute("INSERT OR IGNORE INTO image_people(image_id, person_id) VALUES (?, ?)", (image_id, pid))
-
-
-def _apply_object(conn, image_id: int, obj) -> None:
-    if isinstance(obj, dict):
-        name = obj.get("name") or obj.get("label") or ""
-        where = obj.get("where") or obj.get("where_text") or ""
-        box = obj.get("box")
-        confidence = obj.get("confidence")
-    else:
-        name, where, box, confidence = str(obj), "", None, None
-    if str(name).strip():
-        store.remember_object(conn, image_id, str(name), str(where), box, confidence)
+            store.link_person(conn, image_id, pid, source="manual")
 
 
 def _face_refs(conn) -> list[tuple[int, object]]:
@@ -130,8 +119,8 @@ def _face_refs(conn) -> list[tuple[int, object]]:
     return refs
 
 
-def _run_faces(conn, settings: runtime.Settings, data_dir: Path, image_id: int, stored: Path) -> tuple[list[dict], str]:
-    """Detect + match faces; returns (results, status) with status ok|off|no_models|error."""
+def _analyze_image(settings: runtime.Settings, data_dir: Path, stored: Path) -> tuple[list[dict], str]:
+    """Detect + embed faces outside any DB transaction; status ok|off|no_models|error."""
     if not settings.face_recognition:
         return [], "off"
     engine = faces_mod.get_engine(data_dir / "models")
@@ -142,13 +131,25 @@ def _run_faces(conn, settings: runtime.Settings, data_dir: Path, image_id: int, 
         detections = engine.analyze(rgb)
     except Exception as exc:  # a bad image must not fail the whole remember
         return [], f"error: {exc}"
-    refs = _face_refs(conn)
+    return detections, "ok"
+
+
+def _store_faces(
+    conn,
+    settings: runtime.Settings,
+    refs: list[tuple[int, object]],
+    image_id: int,
+    detections: list[dict],
+    *,
+    keep_unknown: bool | None = None,
+) -> list[dict]:
+    """Write face rows and person links for precomputed detections (caller's transaction)."""
+    keep = settings.store_unknown_faces if keep_unknown is None else keep_unknown
     results = []
-    seen: set[int] = set()
     for index, det in enumerate(detections):
         match = faces_mod.best_match(det["embedding"], refs, settings.face_threshold)
         person_id = match[0] if match else None
-        if person_id is None and not settings.store_unknown_faces:
+        if person_id is None and not keep:
             continue
         cur = conn.execute(
             "INSERT INTO faces(image_id, face_index, bbox, score, embedding, person_id, model)"
@@ -166,16 +167,57 @@ def _run_faces(conn, settings: runtime.Settings, data_dir: Path, image_id: int, 
         face_id = int(cur.lastrowid)
         person_name = ""
         if person_id is not None:
-            conn.execute("INSERT OR IGNORE INTO image_people(image_id, person_id) VALUES (?, ?)", (image_id, person_id))
+            store.link_person(conn, image_id, person_id, source="face")
             row = conn.execute("SELECT name FROM people WHERE id=?", (person_id,)).fetchone()
             person_name = row["name"] if row else ""
-            if person_id not in seen:
-                seen.add(person_id)
         results.append(
             {"face_id": face_id, "person": person_name or None,
              "score": round(match[1], 3) if match else None, "bbox": det["bbox"]}
         )
-    return results, "ok"
+    return results
+
+
+def _ensure_face_rows(conn, services, image_id: int) -> list:
+    """Face rows for an image, detecting on demand when none are stored yet (models were missing
+    at remember time, or store_unknown_faces skipped an unmatched face)."""
+    rows = conn.execute("SELECT * FROM faces WHERE image_id=? ORDER BY face_index", (image_id,)).fetchall()
+    if rows:
+        return rows
+    img = conn.execute("SELECT path FROM images WHERE id=?", (image_id,)).fetchone()
+    if img is None:
+        return []
+    settings = runtime.settings_of(services)
+    data_dir = runtime.data_dir(services)
+    detections, _status = _analyze_image(settings, data_dir, data_dir / img["path"])
+    if not detections:
+        return []
+    refs = _face_refs(conn)
+    with conn:
+        _store_faces(conn, settings, refs, image_id, detections, keep_unknown=True)
+    return conn.execute("SELECT * FROM faces WHERE image_id=? ORDER BY face_index", (image_id,)).fetchall()
+
+
+def _apply_semantics(
+    conn,
+    image_id: int,
+    *,
+    caption: str = "",
+    objects=None,
+    activity: str = "",
+    mood: str = "",
+    mood_confidence: float | None = None,
+    tags=None,
+) -> None:
+    """Apply agent-supplied semantics (empty fields leave the stored value alone)."""
+    data = {
+        "caption": caption or "",
+        "activity": activity or "",
+        "mood": mood or "",
+        "mood_confidence": mood_confidence,
+        "tags": tags or [],
+        "objects": objects or [],
+    }
+    tagging.apply_tagging(conn, image_id, data, source="agent")
 
 
 def remember_image(
@@ -194,6 +236,7 @@ def remember_image(
     tags=None,
     mood_confidence: float | None = None,
     skip_tagging: bool = False,
+    keep_unknown: bool | None = None,
 ) -> dict:
     """Store an image (copy + dedupe), apply faces/people/place/tags and queue tagging."""
     settings = runtime.settings_of(services)
@@ -207,18 +250,9 @@ def remember_image(
         existing = conn.execute("SELECT id FROM images WHERE sha256=?", (sha,)).fetchone()
         if existing is not None:
             image_id = int(existing["id"])
-            with conn:
-                if note:
-                    conn.execute("UPDATE images SET note=? WHERE id=?", (note.strip(), image_id))
-                if place:
-                    pid = store.resolve_place(conn, place, create=True)
-                    conn.execute("UPDATE images SET place_id=? WHERE id=?", (pid, image_id))
-                _apply_people(conn, image_id, people or [])
-                for raw in tags or []:
-                    tag = tagging.normalize_tag(raw)
-                    if tag:
-                        store.add_tag(conn, image_id, "tag", tag, source="agent")
-                store.rebuild_fts(conn, image_id)
+            _enrich_duplicate(conn, services, image_id, note=note, place=place, people=people,
+                              taken_at=taken_at, caption=caption, objects=objects, activity=activity,
+                              mood=mood, tags=tags, mood_confidence=mood_confidence)
             record = image_record(conn, services, image_id) or {}
             record["duplicate"] = True
             return record
@@ -237,34 +271,49 @@ def remember_image(
             tag_state = "pending"
         else:
             tag_state = "skipped"
+
+        # Face work happens before the write transaction: ONNX and file I/O never hold a DB lock.
+        detections, face_status = _analyze_image(settings, data_dir, data_dir / rel)
+        refs = _face_refs(conn)
+        lat = info["lat"] if settings.geo else None
+        lon = info["lon"] if settings.geo else None
+        place_id = None
+        if place:
+            with conn:
+                place_id = store.resolve_place(conn, place, create=True)
+
+        try:
+            with conn:
+                cur = conn.execute(
+                    "INSERT INTO images(sha256, path, thumb, source, source_path, added_at, taken_at,"
+                    " width, height, caption, note, place_id, lat, lon, tag_state)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        sha, rel, thumb, source, str(src), added, taken,
+                        info["width"], info["height"], " ".join(str(caption or "").split()), note.strip(),
+                        place_id, lat, lon, tag_state,
+                    ),
+                )
+                image_id = int(cur.lastrowid)
+        except sqlite3.IntegrityError:
+            # Another writer stored the same bytes between our lookup and the insert.
+            row = conn.execute("SELECT id FROM images WHERE sha256=?", (sha,)).fetchone()
+            if row is None:
+                raise
+            image_id = int(row["id"])
+            _enrich_duplicate(conn, services, image_id, note=note, place=place, people=people,
+                              taken_at=taken_at, caption=caption, objects=objects, activity=activity,
+                              mood=mood, tags=tags, mood_confidence=mood_confidence)
+            record = image_record(conn, services, image_id) or {}
+            record["duplicate"] = True
+            return record
+
         with conn:
-            place_id = store.resolve_place(conn, place, create=True) if place else None
-            lat = info["lat"] if settings.geo else None
-            lon = info["lon"] if settings.geo else None
-            cur = conn.execute(
-                "INSERT INTO images(sha256, path, thumb, source, source_path, added_at, taken_at,"
-                " width, height, caption, note, place_id, lat, lon, tag_state)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    sha, rel, thumb, source, str(src), added, taken,
-                    info["width"], info["height"], " ".join(str(caption or "").split()), note.strip(),
-                    place_id, lat, lon, tag_state,
-                ),
-            )
-            image_id = int(cur.lastrowid)
-            for obj in objects or []:
-                _apply_object(conn, image_id, obj)
-            if caption or activity or mood or tags:
-                data = {
-                    "caption": caption,
-                    "activity": activity,
-                    "mood": mood,
-                    "mood_confidence": mood_confidence,
-                    "tags": tags or [],
-                }
-                tagging.apply_tagging(conn, image_id, data, source="agent")
+            if has_semantics:
+                _apply_semantics(conn, image_id, caption=caption, objects=objects, activity=activity,
+                                 mood=mood, mood_confidence=mood_confidence, tags=tags)
             _apply_people(conn, image_id, people or [])
-            face_results, face_status = _run_faces(conn, settings, data_dir, image_id, data_dir / rel)
+            face_results = _store_faces(conn, settings, refs, image_id, detections, keep_unknown=keep_unknown)
             store.rebuild_fts(conn, image_id)
         record = image_record(conn, services, image_id) or {}
         record["duplicate"] = False
@@ -274,6 +323,50 @@ def remember_image(
         return record
     finally:
         conn.close()
+
+
+def _enrich_duplicate(
+    conn,
+    services,
+    image_id: int,
+    *,
+    note: str = "",
+    place: str = "",
+    people=None,
+    taken_at: str = "",
+    caption: str = "",
+    objects=None,
+    activity: str = "",
+    mood: str = "",
+    tags=None,
+    mood_confidence: float | None = None,
+) -> None:
+    """Apply information supplied for an image that is already stored (same sha256)."""
+    semantics = bool(caption or objects or activity or mood or tags)
+    with conn:
+        if note:
+            conn.execute("UPDATE images SET note=? WHERE id=?", (note.strip(), image_id))
+        if place:
+            pid = store.resolve_place(conn, place, create=True)
+            conn.execute("UPDATE images SET place_id=? WHERE id=?", (pid, image_id))
+        if taken_at:
+            try:
+                parsed = store.parse_time(taken_at)
+            except ValueError:
+                parsed = None
+            if parsed is not None:
+                conn.execute("UPDATE images SET taken_at=? WHERE id=? AND taken_at IS NULL", (parsed, image_id))
+        _apply_people(conn, image_id, people or [])
+        if semantics:
+            _apply_semantics(conn, image_id, caption=caption, objects=objects, activity=activity,
+                             mood=mood, mood_confidence=mood_confidence, tags=tags)
+            conn.execute(
+                "UPDATE images SET tag_state='tagged', tag_error='' WHERE id=? AND tag_state IN ('pending','failed')",
+                (image_id,),
+            )
+        store.rebuild_fts(conn, image_id)
+    # A photo remembered earlier without face rows (models missing then) gets another try.
+    _ensure_face_rows(conn, services, image_id)
 
 
 # ── search ──────────────────────────────────────────────────────────────────
@@ -422,9 +515,9 @@ def name_face(services, image_id: int, name: str, face_id: int | None = None) ->
         if row is None:
             raise ValueError(f"no image with id {image_id}")
         if face_id is None:
-            rows = conn.execute(
-                "SELECT id, person_id FROM faces WHERE image_id=? ORDER BY face_index", (int(image_id),)
-            ).fetchall()
+            # Rows may be missing (models installed later, or store_unknown_faces skipped it):
+            # detect on demand before giving up.
+            rows = _ensure_face_rows(conn, services, int(image_id))
             if not rows:
                 raise ValueError("this image has no detected faces")
             unnamed = [r for r in rows if r["person_id"] is None]
@@ -435,10 +528,13 @@ def name_face(services, image_id: int, name: str, face_id: int | None = None) ->
             ).fetchone()
             if face is None:
                 raise ValueError(f"no face {face_id} on image {image_id}")
+        old_person = face["person_id"]
         with conn:
             pid = store.resolve_person(conn, name, create=True)
             conn.execute("UPDATE faces SET person_id=? WHERE id=?", (pid, face["id"]))
-            conn.execute("INSERT OR IGNORE INTO image_people(image_id, person_id) VALUES (?, ?)", (int(image_id), pid))
+            store.link_person(conn, int(image_id), pid, source="face")
+            if old_person is not None and int(old_person) != pid:
+                store.unlink_face_person(conn, int(image_id), int(old_person))
             store.rebuild_fts(conn, int(image_id))
         record = image_record(conn, services, int(image_id)) or {}
         return {"image_id": int(image_id), "face_id": face["id"], "person_id": pid, "person": name, "record": record}
@@ -539,25 +635,25 @@ def person_cmd(services, action: str = "list", name: str = "", photo: str = "", 
             out = {"person_id": pid, "name": name.strip(), "description": description.strip()}
             if photo:
                 info = remember_image(services, photo, source="reference", note=f"reference photo for {name}",
-                                      skip_tagging=True)
+                                      skip_tagging=True, keep_unknown=True)
                 image_id = info["id"]
                 conn2 = runtime.db(services)
                 try:
+                    faces_rows = _ensure_face_rows(conn2, services, image_id)
+                    if not faces_rows:
+                        raise ValueError(
+                            "no face was found in that photo"
+                            + ("" if settings.face_recognition else " (face_recognition is off)")
+                            + ("" if faces_mod.models_ready(runtime.data_dir(services) / "models")
+                               else f"; run `{services.cli_prefix} visual-memory fetch-models` first")
+                        )
+                    face = max(faces_rows, key=lambda r: float(r["score"] or 0))
+                    old_person = face["person_id"]
                     with conn2:
-                        faces_rows = conn2.execute(
-                            "SELECT id, bbox, score FROM faces WHERE image_id=? ORDER BY score DESC", (image_id,)
-                        ).fetchall()
-                        if not faces_rows:
-                            raise ValueError(
-                                "no face was found in that photo"
-                                + ("" if settings.face_recognition else " (face_recognition is off)")
-                                + ("" if faces_mod.models_ready(runtime.data_dir(services) / "models")
-                                   else f"; run `{services.cli_prefix} visual-memory fetch-models` first")
-                            )
-                        face = faces_rows[0]
                         conn2.execute("UPDATE faces SET person_id=? WHERE id=?", (pid, face["id"]))
-                        conn2.execute("INSERT OR IGNORE INTO image_people(image_id, person_id) VALUES (?, ?)",
-                                      (image_id, pid))
+                        store.link_person(conn2, image_id, pid, source="face")
+                        if old_person is not None and int(old_person) != pid:
+                            store.unlink_face_person(conn2, image_id, int(old_person))
                         store.rebuild_fts(conn2, image_id)
                     out["reference_image_id"] = image_id
                     out["reference_face_id"] = face["id"]
@@ -586,7 +682,7 @@ def place_cmd(
     services,
     action: str = "list",
     name: str = "",
-    kind: str = "room",
+    kind: str = "",
     parent: str = "",
     lat: float | None = None,
     lon: float | None = None,

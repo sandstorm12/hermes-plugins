@@ -68,7 +68,8 @@ Read from `plugins.entries.visual-memory.settings` (see `hermes plugins config v
 | `visual_person` | list / add (with an optional reference photo) / get people |
 | `visual_place` | list / add (room or geo) / get places |
 
-CLI: `hermes visual-memory status`, `hermes visual-memory fetch-models`, `hermes visual-memory scan`.
+CLI: `hermes visual-memory status`, `hermes visual-memory fetch-models`, `hermes visual-memory scan`,
+`hermes visual-memory retag` (re-queue images whose tagging failed).
 
 ## How it works
 
@@ -87,7 +88,8 @@ CLI: `hermes visual-memory status`, `hermes visual-memory fetch-models`, `hermes
 ## Privacy
 
 - Images, thumbnails, face embeddings and the database stay in the plugin's data directory.
-- Tagging sends a ≤ 768 px JPEG to the model provider configured in Hermes.
+- Tagging sends a ≤ 768 px JPEG **and the photo's time string** to the model provider configured
+  in Hermes; nothing else leaves the machine for a tag call.
 - `hermes visual-memory fetch-models` downloads the InsightFace buffalo_l archive from GitHub.
 - No telemetry. To remove everything: `hermes plugins remove visual-memory` and delete
   `~/.hermes/plugin-data/visual-memory/`.

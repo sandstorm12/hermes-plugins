@@ -201,7 +201,8 @@ class FaceEngine:
         else:
             new_w = _INPUT
             new_h = max(1, int(round(_INPUT * im_ratio)))
-        det_scale = new_h / float(h)
+        sx = new_w / float(w)
+        sy = new_h / float(h)
         resized = np.asarray(Image.fromarray(rgb).resize((new_w, new_h), Image.BILINEAR))
         canvas = np.zeros((_INPUT, _INPUT, 3), dtype=np.uint8)
         canvas[:new_h, :new_w] = resized
@@ -241,8 +242,10 @@ class FaceEngine:
             boxes = _distance2bbox(centers, bbox_preds)[pos]
             kpss = _distance2kps(centers, kps_preds)[pos]
             sc = scores[pos]
-            boxes = boxes / det_scale
-            kpss = kpss / det_scale
+            boxes[:, [0, 2]] = boxes[:, [0, 2]] / sx
+            boxes[:, [1, 3]] = boxes[:, [1, 3]] / sy
+            kpss[:, 0::2] = kpss[:, 0::2] / sx
+            kpss[:, 1::2] = kpss[:, 1::2] / sy
             boxes[:, [0, 2]] = np.clip(boxes[:, [0, 2]], 0, w)
             boxes[:, [1, 3]] = np.clip(boxes[:, [1, 3]], 0, h)
             all_boxes.append(boxes)

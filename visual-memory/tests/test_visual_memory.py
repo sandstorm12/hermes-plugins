@@ -7,13 +7,14 @@ import asyncio
 import importlib.util
 import json
 import sys
-import time
 from pathlib import Path
 
 from PIL import Image
 
 from hermes_sdk import testing as T
+from hermes_sdk.hooks import turn as turn_hook
 from hermes_sdk.services import Completion
+from hermes_sdk.snapshots import TurnInput
 
 PLUGIN_DIR = Path(__file__).resolve().parents[1]
 _MOD = None
@@ -54,11 +55,19 @@ def _host(settings=None):
     return T.TestHost(_load().plugin, services=services)
 
 
+def _turn(host):
+    host.fire_hook(turn_hook.before_start, TurnInput(
+        session_id="s1", platform="cli", user_message="hi",
+        conversation_history=[], is_first_turn=False))
+
+
 def test_remember_search_and_entities(tmp_path):
     photo = _image(tmp_path / "photo.png")
 
     async def scenario():
         async with _host({"tag_max_per_min": 600}) as host:
+            mod = _load()
+            services = host.services.to_services()
             rec = host.call_tool("visual_remember", {
                 "path": photo, "place": "kitchen", "people": ["Maya"], "note": "first"})
             assert rec["duplicate"] is False
@@ -70,14 +79,12 @@ def test_remember_search_and_entities(tmp_path):
             again = host.call_tool("visual_remember", {"path": photo})
             assert again["duplicate"] is True and again["id"] == rec["id"]
 
-            # the background worker tags the pending image with the fake main model
-            deadline = time.time() + 5
-            shown = None
-            while time.time() < deadline:
-                await asyncio.sleep(0.05)
-                shown = host.call_tool("visual_show", {"image_id": rec["id"]})
-                if shown["tag_state"] == "tagged":
-                    break
+            # before any turn there is no profile secret scope: the worker must not call the model
+            assert await mod.tagging.run_one(services) is False
+
+            _turn(host)
+            assert await mod.tagging.run_one(services) is True
+            shown = host.call_tool("visual_show", {"image_id": rec["id"]})
             assert shown["tag_state"] == "tagged", shown
             assert shown["caption"] == "A cup on a wooden desk."
             assert shown["activity"] == ["at the laptop"]
@@ -128,6 +135,102 @@ def test_remember_with_agent_tags_skips_tagging(tmp_path):
             assert host.call_tool("visual_search", {"activity": "at the laptop"})["count"] == 1
             assert host.call_tool("visual_search", {"tag": "desk"})["count"] == 1
             assert host.call_tool("visual_search", {"person": "nobody"})["count"] == 0
+
+    asyncio.run(scenario())
+
+
+def test_duplicate_remember_applies_new_fields(tmp_path):
+    photo = _image(tmp_path / "dup.png")
+
+    async def scenario():
+        async with _host() as host:
+            rec = host.call_tool("visual_remember", {"path": photo})
+            assert rec["tag_state"] == "pending"
+            again = host.call_tool("visual_remember", {
+                "path": photo, "caption": "A red mug.", "activity": "cooking",
+                "tags": ["kitchen"], "objects": [{"name": "mug", "where": "left of the sink"}],
+                "people": ["Maya"], "note": "second look"})
+            assert again["duplicate"] is True
+            assert again["tag_state"] == "tagged"
+            assert again["caption"] == "A red mug."
+            assert "kitchen" in again["tags"] and "maya" in [p.lower() for p in again["people"]]
+            assert again["objects"][0]["name"] == "mug"
+            assert host.call_tool("visual_last_seen", {"object": "mug"})["count"] == 1
+
+    asyncio.run(scenario())
+
+
+def test_place_update_does_not_change_kind(tmp_path):
+    async def scenario():
+        async with _host() as host:
+            created = host.call_tool("visual_place", {
+                "action": "add", "name": "SFU", "kind": "geo", "lat": 49.28, "lon": -122.91,
+                "radius_m": 300})
+            assert created["kind"] == "geo"
+            updated = host.call_tool("visual_place", {
+                "action": "add", "name": "SFU", "description": "campus"})
+            assert updated["kind"] == "geo" and updated["description"] == "campus"
+            room = host.call_tool("visual_place", {"action": "add", "name": "desk"})
+            assert room["kind"] == "room"
+
+    asyncio.run(scenario())
+
+
+def test_naming_a_face_removes_the_old_person_link(tmp_path):
+    photo = _image(tmp_path / "face.png", color=(90, 120, 60))
+
+    async def scenario():
+        async with _host() as host:
+            mod = _load()
+            rec = host.call_tool("visual_remember", {"path": photo})
+            services = host.services.to_services()
+            conn = mod.runtime.db(services)
+            with conn:
+                conn.execute(
+                    "INSERT INTO faces(image_id, face_index, bbox, score, embedding, person_id, model)"
+                    " VALUES (?, 0, '[]', 0.9, NULL, NULL, 'test')", (rec["id"],))
+            conn.close()
+
+            first = host.call_tool("visual_name_face", {"image_id": rec["id"], "name": "Alice"})
+            assert host.call_tool("visual_search", {"person": "Alice"})["count"] == 1
+            second = host.call_tool("visual_name_face", {
+                "image_id": rec["id"], "name": "Bob", "face_id": first["face_id"]})
+            assert second["person"] == "Bob"
+            assert host.call_tool("visual_search", {"person": "Alice"})["count"] == 0
+            assert host.call_tool("visual_search", {"person": "Bob"})["count"] == 1
+
+    asyncio.run(scenario())
+
+
+def test_scanner_retries_transient_failures_only(tmp_path):
+    scan_dir = tmp_path / "scan"
+    scan_dir.mkdir()
+    _image(scan_dir / "a.png")
+    (scan_dir / "b.png").write_text("not an image")
+
+    async def scenario():
+        async with _host({"scan_dirs": []}) as host:
+            mod = _load()
+            services = host.services.to_services()
+            host.services.settings.set("scan_dirs", [str(scan_dir)])
+            original = mod.core.remember_image
+            state = {"n": 0}
+
+            def flaky(*args, **kwargs):
+                state["n"] += 1
+                if Path(args[1]).name == "a.png" and state["n"] == 1:
+                    raise RuntimeError("database is locked")  # transient
+                return original(*args, **kwargs)
+
+            mod.core.remember_image = flaky
+            try:
+                assert mod.scanner.scan_once(services) == 0
+                assert mod.scanner.scan_once(services) == 1
+            finally:
+                mod.core.remember_image = original
+            # b.png (permanent failure) is not retried; a.png was remembered on the retry
+            assert mod.scanner.scan_once(services) == 0
+            assert host.call_tool("visual_search", {})["count"] == 1
 
     asyncio.run(scenario())
 

@@ -8,20 +8,38 @@ from pathlib import Path
 
 from . import store
 
-_TURN_CONTEXT: contextvars.Context | None = None
+_TURN_CONTEXTS: dict[str, contextvars.Context] = {}
 _CONTEXT_LOCK = threading.Lock()
 
 
-def set_turn_context(ctx: contextvars.Context | None) -> None:
-    """Keep a copy of the turn's contextvars (the profile secret scope lives there) for the worker."""
-    global _TURN_CONTEXT
-    with _CONTEXT_LOCK:
-        _TURN_CONTEXT = ctx
+def home_key(services: object) -> str:
+    """A stable key for one profile's data directory (the same for tools, hooks and the worker)."""
+    return str(Path(services.data_dir))  # type: ignore[attr-defined]
 
 
-def get_turn_context() -> contextvars.Context | None:
+def set_turn_context(home: str, ctx: contextvars.Context | None) -> None:
+    """Keep a copy of one profile's latest turn contextvars (its secret scope lives there)."""
     with _CONTEXT_LOCK:
-        return _TURN_CONTEXT
+        if ctx is None:
+            _TURN_CONTEXTS.pop(home, None)
+        else:
+            _TURN_CONTEXTS[home] = ctx
+
+
+def has_turn_context(home: str) -> bool:
+    with _CONTEXT_LOCK:
+        return home in _TURN_CONTEXTS
+
+
+def run_in_turn_context(home: str, fn, *args, **kwargs):
+    """Run a blocking call (e.g. services.llm.structured) under a fresh copy of that profile's
+    turn context, so its secret scope travels with it. A Context cannot be entered twice at once,
+    hence a copy per call; None when no turn has run for this profile yet."""
+    with _CONTEXT_LOCK:
+        ctx = _TURN_CONTEXTS.get(home)
+    if ctx is None:
+        return None
+    return ctx.copy().run(fn, *args, **kwargs)
 
 DEFAULTS: dict[str, object] = {
     "scan_dirs": [],

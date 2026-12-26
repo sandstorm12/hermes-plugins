@@ -190,7 +190,7 @@ def visual_place(
     ctx: ToolCall,
     action: str = "list",
     name: str = "",
-    kind: str = "room",
+    kind: str = "",
     parent: str = "",
     lat: float | None = None,
     lon: float | None = None,
@@ -198,8 +198,9 @@ def visual_place(
     description: str = "",
 ) -> dict:
     """Manage places. action "list" lists places; "get" shows one place (needs `name`);
-    "add" creates or updates a place (needs `name`): `kind` is "room" or "geo", `parent` a
-    parent place name (e.g. Home), `lat`/`lon`/`radius_m` for a geo place, `description` free text.
+    "add" creates or updates a place (needs `name`): `kind` is "room" (the default for a new
+    place) or "geo"; on an existing place pass `kind` only to change it. `parent` is a parent
+    place name (e.g. Home), `lat`/`lon`/`radius_m` a geo place, `description` free text.
     """
     try:
         return core.place_cmd(
@@ -215,13 +216,14 @@ def visual_place(
 
 @plugin.on(turn.before_start)
 def _remember_turn_context(ctx: HookContext, event: TurnInput) -> None:
-    """Keep a copy of this turn's contextvars for the background tagging worker.
+    """Keep a copy of this turn's contextvars for this profile's background tagging worker.
 
     A multiplexed gateway installs the profile's secret scope for a turn; the
     worker runs outside one and needs that scope to reach the main model.
+    Keyed by the profile's data directory, so profiles never share a scope.
     """
     try:
-        runtime.set_turn_context(contextvars.copy_context())
+        runtime.set_turn_context(runtime.home_key(ctx.services), contextvars.copy_context())
     except Exception:
         pass
     return None
@@ -229,7 +231,10 @@ def _remember_turn_context(ctx: HookContext, event: TurnInput) -> None:
 
 @plugin.on(tool.observe_call)
 def _remember_what_the_agent_sees(ctx: HookContext, event: ToolProposed) -> None:
-    """Every local image opened with vision_analyze is remembered (source "seen")."""
+    """Queue every local image opened with vision_analyze; the worker remembers it (source "seen").
+
+    Only a cheap queue insert happens here: hashing, thumbnails, ONNX and DB work run in the worker.
+    """
     if event.tool_name != "vision_analyze":
         return
     args = event.args or {}
@@ -242,9 +247,9 @@ def _remember_what_the_agent_sees(ctx: HookContext, event: ToolProposed) -> None
     if not path.is_file():
         return
     try:
-        core.remember_image(ctx.services, str(path), source="seen")
+        scanner.enqueue_path(ctx.services, str(path), source="seen")
     except Exception:  # an observation must never break the tool call
-        logger.debug("visual-memory: could not remember %s", path, exc_info=True)
+        logger.debug("visual-memory: could not queue %s", path, exc_info=True)
 
 
 # ── CLI ─────────────────────────────────────────────────────────────────────
@@ -282,22 +287,29 @@ def _cli_scan(ctx, args) -> str:
     return f"Scanned: {added} new image(s) remembered"
 
 
+@plugin.cli_command("visual-memory retag", description="Retry images whose tagging failed")
+def _cli_retag(ctx, args) -> str:
+    count = tagging.reset_failed(ctx.services)
+    return f"Re-queued {count} image(s) for tagging"
+
+
 # ── setup and background worker ─────────────────────────────────────────────
 
 
 async def _worker(services) -> None:
-    """Scan configured dirs and tag pending images with the main model, at a slow rate."""
+    """Scan configured dirs, remember queued images, and tag pending images with the main model."""
     while True:
         try:
             settings = runtime.settings_of(services)
             if settings.scan_dirs:
                 await asyncio.to_thread(scanner.scan_once, services)
+            await asyncio.to_thread(scanner.drain_pending_paths, services)
             if settings.auto_tag:
                 did = await tagging.run_one(services)
                 if did:
                     await asyncio.sleep(60.0 / settings.tag_max_per_min)
                     continue
-            await asyncio.sleep(8.0 if settings.scan_dirs else 20.0)
+            await asyncio.sleep(8.0)
         except asyncio.CancelledError:
             raise
         except Exception:

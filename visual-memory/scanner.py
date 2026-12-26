@@ -1,8 +1,9 @@
-"""Scan configured directories for new images and remember them."""
+"""Scan configured directories for new images and remember them; drain hook-queued paths."""
 from __future__ import annotations
 
 import logging
 import os
+import time
 from pathlib import Path
 
 from . import core, library, runtime
@@ -14,10 +15,7 @@ MAX_FILES_PER_TICK = 100
 def _iter_candidates(directory: Path, recursive: bool) -> list[Path]:
     if not directory.is_dir():
         return []
-    if recursive:
-        walker = directory.rglob("*")
-    else:
-        walker = directory.iterdir()
+    walker = directory.rglob("*") if recursive else directory.iterdir()
     out = []
     for path in walker:
         try:
@@ -58,13 +56,17 @@ def scan_once(services, limit: int = MAX_FILES_PER_TICK) -> int:
                 row = conn.execute("SELECT mtime_ns, size FROM scanned WHERE path=?", (key,)).fetchone()
                 if row is not None and int(row["mtime_ns"]) == int(stat.st_mtime_ns) and int(row["size"]) == stat.st_size:
                     continue
+                permanent = False
                 try:
-                    record = core.remember_image(services, str(path), source="scan")
+                    record = core.remember_image(services, key, source="scan")
                     if not record.get("duplicate"):
                         added += 1
-                except Exception as exc:
-                    logger.debug("visual-memory: skipped %s: %s", key, exc)
-                finally:
+                except ValueError as exc:
+                    permanent = True  # not an image: never retry this file
+                    logger.debug("visual-memory: skipping %s: %s", key, exc)
+                except Exception as exc:  # transient (DB busy, …): retry on a later tick
+                    logger.debug("visual-memory: will retry %s: %s", key, exc)
+                if permanent or added:
                     conn.execute(
                         "INSERT INTO scanned(path, mtime_ns, size) VALUES (?, ?, ?)"
                         " ON CONFLICT(path) DO UPDATE SET mtime_ns=excluded.mtime_ns, size=excluded.size",
@@ -74,3 +76,45 @@ def scan_once(services, limit: int = MAX_FILES_PER_TICK) -> int:
     finally:
         conn.close()
     return added
+
+
+def enqueue_path(services, path: str, source: str = "seen") -> None:
+    """Queue a local image path (from a hook) for the worker — cheap, no file or model work here."""
+    conn = runtime.db(services)
+    try:
+        with conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO pending_paths(path, source, added_at) VALUES (?, ?, ?)",
+                (str(path), source, time.time()),
+            )
+    finally:
+        conn.close()
+
+
+def drain_pending_paths(services, limit: int = 5) -> int:
+    """Remember queued paths (up to `limit`). A permanent failure drops the row; a transient one
+    leaves it for the next pass."""
+    conn = runtime.db(services)
+    done = 0
+    try:
+        rows = conn.execute(
+            "SELECT path, source FROM pending_paths ORDER BY added_at LIMIT ?", (limit,)
+        ).fetchall()
+        for row in rows:
+            path, source = row["path"], row["source"]
+            drop = False
+            try:
+                core.remember_image(services, path, source=source or "seen")
+                done += 1
+                drop = True
+            except ValueError as exc:  # missing / not an image: never retry
+                drop = True
+                logger.debug("visual-memory: dropping queued %s: %s", path, exc)
+            except Exception as exc:  # e.g. DB busy: try again next pass
+                logger.debug("visual-memory: queued %s will retry: %s", path, exc)
+            if drop:
+                conn.execute("DELETE FROM pending_paths WHERE path=?", (path,))
+                conn.commit()
+    finally:
+        conn.close()
+    return done

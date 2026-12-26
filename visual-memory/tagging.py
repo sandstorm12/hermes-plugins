@@ -96,20 +96,24 @@ async def _structured(services, instructions: str, inputs):
     """Call the main model through the SDK LLM service.
 
     The background worker runs outside a turn, and a multiplexed gateway only
-    installs the profile's secret scope for a turn; a copy of the last turn's
-    contextvars (captured in the `turn.before_start` hook) travels with the call.
+    installs the profile's secret scope for a turn; a copy of that profile's
+    last turn contextvars (captured in the `turn.before_start` hook) travels
+    with the call. `task=None` selects the profile's main model.
     """
     import asyncio
 
-    turn_ctx = runtime.get_turn_context()
+    home = runtime.home_key(services)
 
     def call():
-        kwargs = dict(schema=TAG_SCHEMA, purpose="visual_memory_tag", temperature=0.2, timeout=120)
-        if turn_ctx is not None:
-            return turn_ctx.run(services.llm.structured, instructions, inputs, **kwargs)
-        return services.llm.structured(instructions, inputs, **kwargs)
+        return runtime.run_in_turn_context(
+            home, services.llm.structured, instructions, inputs,
+            schema=TAG_SCHEMA, task=None, purpose="visual_memory_tag", temperature=0.2, timeout=120,
+        )
 
-    return await asyncio.to_thread(call)
+    completion = await asyncio.to_thread(call)
+    if completion is None:  # no turn has run for this profile yet
+        raise RuntimeError("no turn context for this profile yet")
+    return completion
 
 
 def apply_tagging(conn, image_id: int, data: dict, *, source: str = "model") -> None:
@@ -124,15 +128,19 @@ def apply_tagging(conn, image_id: int, data: dict, *, source: str = "model") -> 
         if not name:
             continue
         store.remember_object(conn, image_id, str(name), str(obj.get("where") or ""), obj.get("box"), None)
-    activity = normalize_activity(data.get("activity"))
-    if activity != "unknown":
-        conn.execute("DELETE FROM image_tags WHERE image_id=? AND kind='activity'", (image_id,))
-        store.add_tag(conn, image_id, "activity", activity, source=source)
-    mood = normalize_mood(data.get("mood"))
-    confidence = normalize_confidence(data.get("mood_confidence"))
-    conn.execute("DELETE FROM image_tags WHERE image_id=? AND kind='mood'", (image_id,))
-    if mood != "unknown":
-        store.add_tag(conn, image_id, "mood", mood, confidence=confidence, source=source)
+    activity_raw = str(data.get("activity") or "").strip()
+    if activity_raw:
+        activity = normalize_activity(activity_raw)
+        if activity != "unknown":
+            conn.execute("DELETE FROM image_tags WHERE image_id=? AND kind='activity'", (image_id,))
+            store.add_tag(conn, image_id, "activity", activity, source=source)
+    mood_raw = str(data.get("mood") or "").strip()
+    if mood_raw:
+        mood = normalize_mood(mood_raw)
+        confidence = normalize_confidence(data.get("mood_confidence"))
+        conn.execute("DELETE FROM image_tags WHERE image_id=? AND kind='mood'", (image_id,))
+        if mood != "unknown":
+            store.add_tag(conn, image_id, "mood", mood, confidence=confidence, source=source)
     for raw in data.get("tags") or []:
         tag = normalize_tag(raw)
         if tag:
@@ -162,6 +170,9 @@ async def run_one(services) -> bool:
     """Tag one pending image with the main model. True when an image was processed."""
     settings = runtime.settings_of(services)
     if not settings.auto_tag:
+        return False
+    # No turn has run for this profile yet: the call would fail unscoped and burn attempts.
+    if not runtime.has_turn_context(runtime.home_key(services)):
         return False
     conn = runtime.db(services)
     try:
@@ -199,5 +210,20 @@ async def run_one(services) -> bool:
                 )
             logger.warning("visual-memory: tagging image %s failed: %s", image_id, message)
             raise
+    finally:
+        conn.close()
+
+
+def reset_failed(services) -> int:
+    """Put failed images (and stale claims) back to pending so the worker retries them."""
+    conn = runtime.db(services)
+    try:
+        with conn:
+            cur = conn.execute(
+                "UPDATE images SET tag_state='pending', tag_attempts=0, tag_error='', tag_claimed_at=NULL"
+                " WHERE tag_state='failed' OR (tag_state='tagging' AND COALESCE(tag_claimed_at, 0) < ?)",
+                (time.time() - 600.0,),
+            )
+            return cur.rowcount
     finally:
         conn.close()

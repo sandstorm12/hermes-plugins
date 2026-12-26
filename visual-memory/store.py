@@ -93,7 +93,14 @@ CREATE INDEX IF NOT EXISTS idx_tags_kind_value ON image_tags(kind, value);
 CREATE TABLE IF NOT EXISTS image_people (
     image_id INTEGER NOT NULL REFERENCES images(id) ON DELETE CASCADE,
     person_id INTEGER NOT NULL REFERENCES people(id) ON DELETE CASCADE,
+    source TEXT NOT NULL DEFAULT 'manual',
     PRIMARY KEY (image_id, person_id)
+);
+
+CREATE TABLE IF NOT EXISTS pending_paths (
+    path TEXT PRIMARY KEY,
+    source TEXT NOT NULL DEFAULT 'seen',
+    added_at REAL NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS scanned (
@@ -120,6 +127,10 @@ def connect(db_path: str | Path) -> sqlite3.Connection:
     conn.execute("PRAGMA foreign_keys=ON")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.executescript(SCHEMA)
+    # Migration: image_people gained a source column ('manual' | 'face').
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(image_people)")}
+    if "source" not in columns:
+        conn.execute("ALTER TABLE image_people ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'")
     conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', ?)", (SCHEMA_VERSION,))
     conn.commit()
     return conn
@@ -332,6 +343,33 @@ def add_tag(
         " confidence=COALESCE(excluded.confidence, image_tags.confidence), source=excluded.source",
         (image_id, kind, value, confidence, source),
     )
+
+
+def link_person(conn: sqlite3.Connection, image_id: int, person_id: int, *, source: str = "manual") -> None:
+    """Link a person to an image; a manual link is never removed by face reassignment."""
+    if source == "manual":
+        conn.execute(
+            "INSERT INTO image_people(image_id, person_id, source) VALUES (?, ?, 'manual')"
+            " ON CONFLICT(image_id, person_id) DO UPDATE SET source='manual'",
+            (image_id, person_id),
+        )
+    else:
+        conn.execute(
+            "INSERT OR IGNORE INTO image_people(image_id, person_id, source) VALUES (?, ?, 'face')",
+            (image_id, person_id),
+        )
+
+
+def unlink_face_person(conn: sqlite3.Connection, image_id: int, person_id: int) -> None:
+    """After a face changes person: drop the old face-derived link if no face supports it any more."""
+    still = conn.execute(
+        "SELECT 1 FROM faces WHERE image_id=? AND person_id=? LIMIT 1", (image_id, person_id)
+    ).fetchone()
+    if still is None:
+        conn.execute(
+            "DELETE FROM image_people WHERE image_id=? AND person_id=? AND source='face'",
+            (image_id, person_id),
+        )
 
 
 # ── FTS ──────────────────────────────────────────────────────────────────────

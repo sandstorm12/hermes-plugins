@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 import io
 import shutil
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from PIL import Image, ImageOps
@@ -64,6 +64,18 @@ def _dms(value: object) -> float | None:
         return None
 
 
+def _exif_offset(value: object) -> timezone | None:
+    """An EXIF offset string like '+05:30' / '-07:00' as a timezone."""
+    try:
+        text = str(value or "").strip()
+        if len(text) == 6 and text[0] in "+-" and text[3] == ":":
+            sign = 1 if text[0] == "+" else -1
+            return timezone(sign * timedelta(hours=int(text[1:3]), minutes=int(text[4:6])))
+    except (ValueError, TypeError):
+        pass
+    return None
+
+
 def inspect(path: str | Path) -> dict:
     """Validate and describe an image: size, format suffix, EXIF time and GPS.
 
@@ -81,9 +93,12 @@ def inspect(path: str | Path) -> dict:
     raw = exif.get(36867) or exif.get(306)  # DateTimeOriginal, DateTime
     if raw:
         try:
-            taken = datetime.strptime(str(raw).strip()[:19], "%Y:%m:%d %H:%M:%S").timestamp()
+            naive = datetime.strptime(str(raw).strip()[:19], "%Y:%m:%d %H:%M:%S")
         except ValueError:
-            taken = None
+            naive = None
+        if naive is not None:
+            offset = _exif_offset(exif.get(36881) or exif.get(36880))  # OffsetTimeOriginal, OffsetTime
+            taken = (naive.replace(tzinfo=offset) if offset else naive).timestamp()
     lat, lon = _gps_coords(exif)
     suffix = _FORMAT_SUFFIX.get(fmt)
     if suffix is None:
