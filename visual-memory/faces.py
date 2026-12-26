@@ -190,7 +190,42 @@ class FaceEngine:
             self._out_specs.append((out.name, last))
 
     def detect(self, rgb: np.ndarray, threshold: float = _DET_THRESHOLD) -> list[dict]:
-        """List of {bbox, kps, score} in original-image pixel coordinates."""
+        """List of {bbox, kps, score} in original-image pixel coordinates.
+
+        A face that fills the frame (a tight crop) has no margin and scores just under the
+        threshold; when the first pass finds nothing, retry once on a padded copy and map
+        the boxes back.
+        """
+        dets = self._detect_once(rgb, threshold)
+        if dets:
+            return dets
+        h, w = rgb.shape[:2]
+        if h == 0 or w == 0:
+            return []
+        pad = max(16, int(0.4 * max(h, w)))
+        fill = np.median(rgb.reshape(-1, 3), axis=0).astype(np.uint8)
+        padded = np.empty((h + 2 * pad, w + 2 * pad, 3), dtype=np.uint8)
+        padded[:] = fill
+        padded[pad:pad + h, pad:pad + w] = rgb
+        out = []
+        for det in self._detect_once(padded, threshold):
+            b = det["bbox"]
+            out.append(
+                {
+                    "bbox": [
+                        round(max(0.0, b[0] - pad), 1),
+                        round(max(0.0, b[1] - pad), 1),
+                        round(min(float(w), b[2] - pad), 1),
+                        round(min(float(h), b[3] - pad), 1),
+                    ],
+                    "kps": np.asarray(det["kps"], dtype=np.float32) - float(pad),
+                    "score": det["score"],
+                }
+            )
+        return out
+
+    def _detect_once(self, rgb: np.ndarray, threshold: float = _DET_THRESHOLD) -> list[dict]:
+        """One SCRFD pass: {bbox, kps, score} in the given image's pixel coordinates."""
         h, w = rgb.shape[:2]
         if h == 0 or w == 0:
             return []
