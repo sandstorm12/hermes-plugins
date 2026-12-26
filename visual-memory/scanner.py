@@ -35,7 +35,7 @@ def _iter_candidates(directory: Path, recursive: bool) -> list[Path]:
 def scan_once(services, limit: int = MAX_FILES_PER_TICK) -> int:
     """Remember new image files under the `scan_dirs` setting. Returns how many were added."""
     settings = runtime.settings_of(services)
-    dirs = settings.scan_dirs
+    dirs = runtime.capture_dirs(services)
     if not dirs:
         return 0
     conn = runtime.db(services)
@@ -56,17 +56,18 @@ def scan_once(services, limit: int = MAX_FILES_PER_TICK) -> int:
                 row = conn.execute("SELECT mtime_ns, size FROM scanned WHERE path=?", (key,)).fetchone()
                 if row is not None and int(row["mtime_ns"]) == int(stat.st_mtime_ns) and int(row["size"]) == stat.st_size:
                     continue
-                permanent = False
+                handled = False
                 try:
                     record = core.remember_image(services, key, source="scan")
+                    handled = True  # stored, or a duplicate of an image already in the library
                     if not record.get("duplicate"):
                         added += 1
                 except ValueError as exc:
-                    permanent = True  # not an image: never retry this file
+                    handled = True  # not an image: never retry this file
                     logger.debug("visual-memory: skipping %s: %s", key, exc)
                 except Exception as exc:  # transient (DB busy, …): retry on a later tick
                     logger.debug("visual-memory: will retry %s: %s", key, exc)
-                if permanent or added:
+                if handled:
                     conn.execute(
                         "INSERT INTO scanned(path, mtime_ns, size) VALUES (?, ?, ?)"
                         " ON CONFLICT(path) DO UPDATE SET mtime_ns=excluded.mtime_ns, size=excluded.size",

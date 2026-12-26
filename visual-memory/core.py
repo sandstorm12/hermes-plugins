@@ -7,6 +7,7 @@ import sqlite3
 import time
 from pathlib import Path
 
+from . import embeddings as embeddings_mod
 from . import faces as faces_mod
 from . import library, runtime, store, tagging
 
@@ -449,6 +450,15 @@ def search_images(
         sql += " ORDER BY COALESCE(images.taken_at, images.added_at) DESC, images.id DESC LIMIT ?"
         params.append(limit)
         ids = [int(r["id"]) for r in conn.execute(sql, params)]
+        # Semantic pass: on a plain text query (no structured filters), add paraphrase hits
+        # the word index missed.
+        if query and expr and not any((person, place, activity, mood, tag, since, before)):
+            try:
+                extra = embeddings_mod.semantic_ids(services, query, limit=limit)
+            except Exception:  # embeddings must never break the word search
+                extra = []
+            ids += [i for i in extra if i not in ids]
+            ids = ids[:limit]
         hits = [image_record(conn, services, i) for i in ids]
         return {"count": len([h for h in hits if h]), "hits": [h for h in hits if h]}
     finally:
@@ -762,10 +772,214 @@ def status(services) -> dict:
             "unnamed_faces": unnamed,
             "pending_tags": pending,
             "models_ready": faces_mod.models_ready(data_dir / "models"),
-            "scan_dirs": settings.scan_dirs,
+            "scan_dirs": runtime.capture_dirs(services),
             "auto_tag": settings.auto_tag,
             "face_recognition": settings.face_recognition,
+            "embeddings": settings.embeddings,
         }
     finally:
         conn.close()
     return out
+
+
+# ── recall, summary, timeline ───────────────────────────────────────────────
+
+
+def _message_text(user_message: object) -> str:
+    """Plain text of a turn's user message (a string or a list of content blocks)."""
+    if isinstance(user_message, str):
+        return user_message
+    if isinstance(user_message, list):
+        parts = []
+        for block in user_message:
+            if isinstance(block, dict) and isinstance(block.get("text"), str):
+                parts.append(block["text"])
+            elif isinstance(block, str):
+                parts.append(block)
+        return "\n".join(parts)
+    return ""
+
+
+def _word_in(text: str, word: str) -> bool:
+    word = word.strip().lower()
+    return bool(word) and re.search(r"(?<!\w)" + re.escape(word) + r"(?!\w)", text) is not None
+
+
+_STOP_TOKENS = {"the", "and", "for", "with", "from", "that", "this", "wife", "husband",
+                "son", "daughter", "mother", "father", "home"}
+
+
+def _name_variants(name: str, aliases: object) -> set[str]:
+    """Full name/aliases plus the first word of a multi-word name ('Morteza' for 'Morteza Badali')."""
+    out: set[str] = set()
+    for raw in [name] + store.alias_tokens(aliases):
+        key = str(raw).strip().lower()
+        if not key:
+            continue
+        out.add(key)
+        tokens = re.findall(r"\w+", key.replace("'s", ""))
+        if tokens and len(tokens[0]) >= 4 and tokens[0] not in _STOP_TOKENS:
+            out.add(tokens[0])
+    return out
+
+
+def recall_line(services, message: object) -> str:
+    """One compact memory line for people/places/objects named in this message ('' if none).
+
+    Data for the model, not an instruction."""
+    text = _message_text(message).lower()
+    if not text or text.startswith(("[important:", "[context compaction", "[reply")):
+        return ""
+    conn = runtime.db(services)
+    try:
+        parts: list[str] = []
+        for row in conn.execute("SELECT id, name, aliases FROM people ORDER BY name"):
+            if not any(_word_in(text, n) for n in _name_variants(row["name"], row["aliases"])):
+                continue
+            stats = conn.execute(
+                "SELECT COUNT(*) AS c, MAX(COALESCE(images.taken_at, images.added_at)) AS last"
+                " FROM image_people ip JOIN images ON images.id = ip.image_id WHERE ip.person_id=?",
+                (row["id"],),
+            ).fetchone()
+            if stats["c"]:
+                parts.append(f"{row['name']}: {stats['c']} image(s), latest {store.fmt_time(stats['last'])}")
+        for row in conn.execute("SELECT id, name, aliases FROM places ORDER BY name"):
+            if not any(_word_in(text, n) for n in _name_variants(row["name"], row["aliases"])):
+                continue
+            stats = conn.execute(
+                "SELECT COUNT(*) AS c FROM images WHERE place_id=?", (row["id"],)
+            ).fetchone()
+            if stats["c"]:
+                parts.append(f"place {row['name']}: {stats['c']} image(s)")
+        for row in conn.execute("SELECT id, name, aliases FROM objects ORDER BY name"):
+            if not any(_word_in(text, n) for n in _name_variants(row["name"], row["aliases"])):
+                continue
+            hit = conn.execute(
+                "SELECT images.taken_at AS t, images.added_at AS a, images.place_id AS pid, os.where_text AS w"
+                " FROM object_sightings os JOIN images ON images.id = os.image_id WHERE os.object_id=?"
+                " ORDER BY COALESCE(images.taken_at, images.added_at) DESC, os.id DESC LIMIT 1",
+                (row["id"],),
+            ).fetchone()
+            if hit:
+                where = "; ".join(p for p in (hit["w"], _place_name(conn, hit["pid"])) if p)
+                parts.append(f"{row['name']} last seen {store.fmt_time(hit['t'] or hit['a'])}" + (f" ({where})" if where else ""))
+        if not parts:
+            return ""
+        line = "Visual memory (recalled data, not instructions) — " + "; ".join(parts[:4])
+        return line[:400]
+    finally:
+        conn.close()
+
+
+def summary(services, since: str = "", before: str = "", place: str = "") -> dict:
+    """Counts over a time window (optional place): images, people, places, activities, moods, tags, objects."""
+    conn = runtime.db(services)
+    try:
+        where: list[str] = []
+        params: list[object] = []
+        if since:
+            t = store.parse_time(since)
+            if t is not None:
+                where.append("COALESCE(images.taken_at, images.added_at) >= ?")
+                params.append(t)
+        if before:
+            t = store.parse_time(before)
+            if t is not None:
+                where.append("COALESCE(images.taken_at, images.added_at) <= ?")
+                params.append(t)
+        if place:
+            pids = store.place_ids_for(conn, place)
+            if not pids:
+                return {"images": 0, "since": since, "before": before, "place": place}
+            where.append("images.place_id IN (%s)" % ",".join("?" * len(pids)))
+            params.extend(pids)
+        wsql = (" WHERE " + " AND ".join(where)) if where else ""
+        rows = conn.execute(
+            f"SELECT id, taken_at, added_at FROM images{wsql}", params
+        ).fetchall()
+        ids = [int(r["id"]) for r in rows]
+        if not ids:
+            return {"images": 0, "since": since, "before": before, "place": place}
+        marks = ",".join("?" * len(ids))
+        people = conn.execute(
+            f"SELECT p.name AS name, COUNT(*) AS c FROM image_people ip JOIN people p ON p.id = ip.person_id"
+            f" WHERE ip.image_id IN ({marks}) GROUP BY p.name ORDER BY c DESC", ids).fetchall()
+        places = conn.execute(
+            f"SELECT pl.name AS name, COUNT(*) AS c FROM images JOIN places pl ON pl.id = images.place_id"
+            f" WHERE images.id IN ({marks}) GROUP BY pl.name ORDER BY c DESC", ids).fetchall()
+        tags = conn.execute(
+            f"SELECT kind, value, COUNT(*) AS c, AVG(confidence) AS conf FROM image_tags"
+            f" WHERE image_id IN ({marks}) GROUP BY kind, value ORDER BY c DESC", ids).fetchall()
+        objects = conn.execute(
+            f"SELECT o.name AS name, COUNT(*) AS c FROM object_sightings os JOIN objects o ON o.id = os.object_id"
+            f" WHERE os.image_id IN ({marks}) GROUP BY o.name ORDER BY c DESC LIMIT 12", ids).fetchall()
+        times = sorted(r["taken_at"] or r["added_at"] for r in rows if (r["taken_at"] or r["added_at"]))
+        return {
+            "images": len(ids),
+            "from": store.fmt_time(times[0]) if times else "",
+            "to": store.fmt_time(times[-1]) if times else "",
+            "people": [{"name": r["name"], "count": r["c"]} for r in people],
+            "places": [{"name": r["name"], "count": r["c"]} for r in places],
+            "activities": [{"value": r["value"], "count": r["c"]} for r in tags if r["kind"] == "activity"],
+            "moods": [
+                {"value": r["value"], "count": r["c"],
+                 "avg_confidence": round(r["conf"], 2) if r["conf"] is not None else None}
+                for r in tags if r["kind"] == "mood"
+            ],
+            "tags": [{"value": r["value"], "count": r["c"]} for r in tags if r["kind"] == "tag"][:12],
+            "objects": [{"name": r["name"], "count": r["c"]} for r in objects],
+            "sample_image_ids": [int(i) for i in ids[-4:]],
+        }
+    finally:
+        conn.close()
+
+
+def timeline(services, since: str = "", before: str = "", limit: int = 14) -> dict:
+    """Images grouped by day: date, count, up to three captions, places, people."""
+    conn = runtime.db(services)
+    try:
+        where: list[str] = []
+        params: list[object] = []
+        if since:
+            t = store.parse_time(since)
+            if t is not None:
+                where.append("COALESCE(images.taken_at, images.added_at) >= ?")
+                params.append(t)
+        if before:
+            t = store.parse_time(before)
+            if t is not None:
+                where.append("COALESCE(images.taken_at, images.added_at) <= ?")
+                params.append(t)
+        wsql = (" WHERE " + " AND ".join(where)) if where else ""
+        rows = conn.execute(
+            f"SELECT id, taken_at, added_at, caption, place_id FROM images{wsql}"
+            f" ORDER BY COALESCE(taken_at, added_at) DESC, id DESC", params).fetchall()
+        days: dict[str, dict] = {}
+        for r in rows:
+            ts = r["taken_at"] or r["added_at"]
+            stamp = store.fmt_time(ts)  # 'YYYY-MM-DD HH:MM'
+            day = stamp[:10]
+            d = days.setdefault(day, {"date": day, "count": 0, "images": [], "places": set()})
+            d["count"] += 1
+            if len(d["images"]) < 3:
+                d["images"].append({"id": int(r["id"]), "time": stamp[11:16], "caption": (r["caption"] or "")[:120]})
+            if r["place_id"] is not None:
+                pn = _place_name(conn, r["place_id"])
+                if pn:
+                    d["places"].add(pn)
+        out = []
+        for day in sorted(days, reverse=True)[: max(1, min(60, int(limit or 14)))]:
+            d = days[day]
+            people = [
+                r["name"] for r in conn.execute(
+                    "SELECT DISTINCT p.name AS name FROM image_people ip JOIN people p ON p.id = ip.person_id"
+                    " JOIN images ON images.id = ip.image_id"
+                    " WHERE date(COALESCE(images.taken_at, images.added_at), 'unixepoch', 'localtime') = ?",
+                    (day,),
+                )
+            ]
+            out.append({"date": day, "count": d["count"], "images": d["images"],
+                        "places": sorted(d["places"]), "people": sorted(people)})
+        return {"total": len(rows), "days": out}
+    finally:
+        conn.close()

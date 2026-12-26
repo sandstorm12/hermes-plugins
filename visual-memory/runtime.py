@@ -51,7 +51,33 @@ DEFAULTS: dict[str, object] = {
     "tag_max_per_min": 2.0,
     "tag_image_max_px": 768,
     "geo": True,
+    "embeddings": False,
+    "embed_url": "http://127.0.0.1:11434/v1/embeddings",
+    "embed_model": "bge-m3",
+    "embed_min_score": 0.35,
 }
+
+
+def capture_dirs(services: object) -> list[str]:
+    """Directories the scanner reads: the scan_dirs setting plus the profile's own inbound image
+    caches (Telegram photos in cache/images, CLI-pasted images in images)."""
+    out: list[str] = []
+    try:
+        out.extend(settings_of(services).scan_dirs)
+    except Exception:
+        pass
+    try:
+        home = Path(services.profile_home)  # type: ignore[attr-defined]
+        out.extend([str(home / "cache" / "images"), str(home / "images")])
+    except Exception:
+        pass
+    seen: set[str] = set()
+    unique = []
+    for d in out:
+        if d and d not in seen:
+            seen.add(d)
+            unique.append(d)
+    return unique
 
 
 class Settings:
@@ -113,6 +139,26 @@ class Settings:
     @property
     def geo(self) -> bool:
         return bool(self._get("geo"))
+
+    @property
+    def embeddings(self) -> bool:
+        return bool(self._get("embeddings"))
+
+    @property
+    def embed_url(self) -> str:
+        value = str(self._get("embed_url") or "").strip()
+        return value or "http://127.0.0.1:11434/v1/embeddings"
+
+    @property
+    def embed_model(self) -> str:
+        return str(self._get("embed_model") or "bge-m3").strip() or "bge-m3"
+
+    @property
+    def embed_min_score(self) -> float:
+        try:
+            return float(self._get("embed_min_score"))
+        except (TypeError, ValueError):
+            return 0.35
 
 
 def settings_of(services: object) -> Settings:

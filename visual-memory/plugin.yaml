@@ -12,7 +12,7 @@ tags: [visual-memory, images, photos, people, faces, places, objects]
 python_dependencies:
   - "onnxruntime>=1.20,<2"
 config_schema:
-  scan_dirs: {type: list, default: [], description: "Directories scanned for new images (e.g. a photo folder)"}
+  scan_dirs: {type: list, default: [], description: "Extra directories scanned for new images (e.g. a camera or photo folder); the profile's inbound image caches are always scanned"}
   scan_recursive: {type: bool, default: true, description: "Recurse into subdirectories of scan_dirs"}
   face_recognition: {type: bool, default: true, description: "Run local face detection and recognition (needs the face models)"}
   face_threshold: {type: float, default: 0.45, description: "Cosine similarity needed to match a face to a person"}
@@ -21,6 +21,10 @@ config_schema:
   tag_max_per_min: {type: float, default: 2.0, description: "Most tagging calls per minute"}
   tag_image_max_px: {type: int, default: 768, description: "Largest image side sent to the model for tagging"}
   geo: {type: bool, default: true, description: "Store EXIF GPS coordinates"}
+  embeddings: {type: bool, default: false, description: "Semantic search: embed captions/tags and match queries by meaning (needs an embeddings endpoint)"}
+  embed_url: {type: str, default: "http://127.0.0.1:11434/v1/embeddings", description: "OpenAI-compatible embeddings endpoint"}
+  embed_model: {type: str, default: "bge-m3", description: "Embedding model name"}
+  embed_min_score: {type: float, default: 0.35, description: "Minimum cosine similarity for a semantic hit"}
 provides_tools:
   - visual_last_seen
   - visual_name_face
@@ -29,7 +33,9 @@ provides_tools:
   - visual_remember
   - visual_search
   - visual_show
+  - visual_summary
   - visual_tag
+  - visual_timeline
 provides_hooks:
   - pre_llm_call
   - pre_tool_call

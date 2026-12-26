@@ -109,6 +109,15 @@ CREATE TABLE IF NOT EXISTS scanned (
     size INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS image_embeddings (
+    image_id INTEGER PRIMARY KEY REFERENCES images(id) ON DELETE CASCADE,
+    model TEXT NOT NULL DEFAULT '',
+    dim INTEGER NOT NULL DEFAULT 0,
+    vector BLOB NOT NULL,
+    text_hash TEXT NOT NULL DEFAULT '',
+    updated_at REAL NOT NULL
+);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS images_fts USING fts5(
     caption, note, people, place, objects, tags, tokenize='unicode61'
 );

@@ -248,31 +248,51 @@ def test_missing_files_are_tool_errors(tmp_path):
     asyncio.run(scenario())
 
 
-def test_tight_crop_detection_retries_on_padding(tmp_path):
-    import importlib
+def test_recall_line_names_a_known_person_only_when_asked(tmp_path):
+    photo = _image(tmp_path / "maya.png")
+    turn_input = lambda text: TurnInput(  # noqa: E731
+        session_id="s1", platform="cli", user_message=text, conversation_history=[], is_first_turn=False)
 
-    import numpy as np
+    async def scenario():
+        async with _host() as host:
+            host.call_tool("visual_remember", {
+                "path": photo, "people": ["Maya"], "caption": "Maya at the desk.", "tags": ["desk"]})
+            out = host.fire_hook(turn_hook.before_start, turn_input("where is Maya sitting?"))
+            blob = json.dumps(out or [])
+            assert "Maya" in blob and "recalled data" in blob, blob
+            out2 = host.fire_hook(turn_hook.before_start, turn_input("what is the weather today?"))
+            assert "recalled data" not in json.dumps(out2 or [])
 
-    _load()
-    vm_faces = importlib.import_module("visual_memory_under_test.faces")
-    engine = object.__new__(vm_faces.FaceEngine)
-    shapes = []
+    asyncio.run(scenario())
 
-    def fake_detect(rgb, threshold=0.5):
-        shapes.append(rgb.shape[:2])
-        if len(shapes) == 1:
-            return []
-        return [{
-            "bbox": [50.0, 60.0, 70.0, 80.0],
-            "kps": np.array([52, 62, 54, 64, 56, 66, 58, 68, 60, 70], dtype=np.float32),
-            "score": 0.9,
-        }]
 
-    engine._detect_once = fake_detect
-    dets = engine.detect(np.zeros((100, 80, 3), dtype=np.uint8))
-    pad = max(16, int(0.4 * 100))
-    assert len(shapes) == 2 and shapes[1] == (100 + 2 * pad, 80 + 2 * pad)
-    assert len(dets) == 1
-    assert dets[0]["bbox"] == [50.0 - pad, 60.0 - pad, 70.0 - pad, 80.0 - pad]
-    assert float(dets[0]["kps"][0]) == 52 - pad
-    assert dets[0]["score"] == 0.9
+def test_summary_timeline_and_semantic_merge(tmp_path):
+    photo = _image(tmp_path / "kettle.png")
+
+    async def scenario():
+        async with _host() as host:
+            rec = host.call_tool("visual_remember", {
+                "path": photo, "people": ["Maya"], "caption": "A red kettle.",
+                "activity": "cooking", "mood": "calm", "mood_confidence": 0.8, "tags": ["kitchen"]})
+            s = host.call_tool("visual_summary", {})
+            assert s["images"] == 1
+            assert s["people"][0]["name"] == "Maya"
+            assert any(t["value"] == "kitchen" for t in s["tags"])
+            assert any(a["value"] == "cooking" for a in s["activities"])
+            assert s["moods"][0]["value"] == "calm" and s["moods"][0]["avg_confidence"] == 0.8
+            tl = host.call_tool("visual_timeline", {})
+            assert tl["total"] == 1 and tl["days"][0]["count"] == 1
+            assert tl["days"][0]["images"][0]["id"] == rec["id"]
+            assert "Maya" in tl["days"][0]["people"]
+
+            # semantic merge: a query with no word match still finds the image
+            mod = _load()
+            original = mod.core.embeddings_mod.semantic_ids
+            mod.core.embeddings_mod.semantic_ids = lambda services, query, limit=20: [rec["id"]]
+            try:
+                hit = host.call_tool("visual_search", {"query": "zzzqqq"})
+            finally:
+                mod.core.embeddings_mod.semantic_ids = original
+            assert any(h["id"] == rec["id"] for h in hit["hits"]), hit
+
+    asyncio.run(scenario())

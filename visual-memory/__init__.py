@@ -11,10 +11,10 @@ import logging
 from pathlib import Path
 
 from hermes_sdk import CliArgument, CliResult, HookContext, Plugin, ToolCall, ToolError
-from hermes_sdk.hooks import ToolProposed, TurnInput, tool, turn
+from hermes_sdk.hooks import AddContext, ToolProposed, TurnInput, tool, turn
 from pydantic import BaseModel
 
-from . import core, faces, runtime, scanner, tagging
+from . import core, embeddings, faces, runtime, scanner, tagging
 
 logger = logging.getLogger(__name__)
 
@@ -90,13 +90,39 @@ def visual_search(
     phone, in the bathroom, other), `mood` (calm, happy, tired, focused, stressed, neutral),
     `tag` (a free tag value), `since`/`before` (YYYY-MM-DD or YYYY-MM-DD HH:MM). Newest first.
     Each hit carries id, when, caption, people, place, activity/mood, objects, tags and the
-    local image path (open it with vision_analyze).
+    local image path (open it with vision_analyze). With `embeddings: on` a plain text query
+    also adds semantic (meaning) matches after the word matches.
     """
     try:
         return core.search_images(
             ctx.services, query=query, person=person, place=place, activity=activity, mood=mood,
             tag=tag, since=since, before=before, limit=limit,
         )
+    except ValueError as exc:
+        return _err(exc)
+
+
+@plugin.tool(toolset="visual-memory", emoji="📊", summary="Summary of visual memory over a time range")
+def visual_summary(ctx: ToolCall, since: str = "", before: str = "", place: str = "") -> dict:
+    """Count what visual memory holds for a time window (YYYY-MM-DD or YYYY-MM-DD HH:MM, both
+    optional): images, people seen, places, activities, apparent moods (with average confidence),
+    top tags and objects, plus a few sample image ids. Narrow with `place` (name or alias,
+    includes its child places). Use for "what did I do yesterday", "how was this week".
+    """
+    try:
+        return core.summary(ctx.services, since=since, before=before, place=place)
+    except ValueError as exc:
+        return _err(exc)
+
+
+@plugin.tool(toolset="visual-memory", emoji="🗓️", summary="Day-by-day timeline of remembered images")
+def visual_timeline(ctx: ToolCall, since: str = "", before: str = "", limit: int = 14) -> dict:
+    """Images grouped by day (newest first, at most `limit` days): date, count, up to three
+    captions with image ids, the places and the people of that day. Optional `since`/`before`
+    (YYYY-MM-DD or YYYY-MM-DD HH:MM) bound the range.
+    """
+    try:
+        return core.timeline(ctx.services, since=since, before=before, limit=limit)
     except ValueError as exc:
         return _err(exc)
 
@@ -215,17 +241,26 @@ def visual_place(
 
 
 @plugin.on(turn.before_start)
-def _remember_turn_context(ctx: HookContext, event: TurnInput) -> None:
-    """Keep a copy of this turn's contextvars for this profile's background tagging worker.
+def _remember_turn_context(ctx: HookContext, event: TurnInput) -> AddContext | None:
+    """Keep this profile's turn context for the tagging worker, and recall named things.
 
     A multiplexed gateway installs the profile's secret scope for a turn; the
     worker runs outside one and needs that scope to reach the main model.
     Keyed by the profile's data directory, so profiles never share a scope.
+    A person, place or object from the user's message that visual memory knows
+    gets one data line appended to the message (AddContext).
     """
     try:
         runtime.set_turn_context(runtime.home_key(ctx.services), contextvars.copy_context())
     except Exception:
         pass
+    try:
+        line = core.recall_line(ctx.services, event.user_message)
+    except Exception:  # recall must never break a turn
+        logger.debug("visual-memory: recall failed", exc_info=True)
+        line = ""
+    if line:
+        return AddContext(line)
     return None
 
 
@@ -297,18 +332,21 @@ def _cli_retag(ctx, args) -> str:
 
 
 async def _worker(services) -> None:
-    """Scan configured dirs, remember queued images, and tag pending images with the main model."""
+    """Scan capture dirs, remember queued images, tag and embed pending images."""
     while True:
         try:
             settings = runtime.settings_of(services)
-            if settings.scan_dirs:
+            if runtime.capture_dirs(services):
                 await asyncio.to_thread(scanner.scan_once, services)
             await asyncio.to_thread(scanner.drain_pending_paths, services)
+            did = False
             if settings.auto_tag:
                 did = await tagging.run_one(services)
-                if did:
-                    await asyncio.sleep(60.0 / settings.tag_max_per_min)
-                    continue
+            if settings.embeddings:
+                await asyncio.to_thread(embeddings.embed_pending, services)
+            if did:
+                await asyncio.sleep(60.0 / settings.tag_max_per_min)
+                continue
             await asyncio.sleep(8.0)
         except asyncio.CancelledError:
             raise
