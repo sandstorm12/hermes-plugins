@@ -1,0 +1,22 @@
+name: live-status-bubble
+version: 0.2.0
+description: "A temporary Telegram bubble, edited in place while a turn runs — spinner + current tool — deleted when the reply starts or the turn ends."
+author: sandstorm12
+license: MIT
+homepage: https://github.com/sandstorm12/hermes-plugins/tree/main/live-status-bubble
+manifest_version: 2
+api_version: 1
+requires_hermes: ">=1.1.0"
+tags: [telegram, status, bubble]
+requires_env:
+  - name: TELEGRAM_BOT_TOKEN
+    description: "The Telegram bot token the Hermes gateway already uses"
+    url: https://core.telegram.org/bots/tutorial
+    secret: true
+provides_hooks:
+  - agent_loop_stopped
+  - on_session_end
+  - on_session_finalize
+  - on_stream_delta
+  - on_tool_start
+  - pre_llm_call
