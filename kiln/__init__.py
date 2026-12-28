@@ -36,20 +36,22 @@ def kiln_start(
     command: str,
     name: str = "",
     workdir: str = "",
-    log: str = "",
     every: int = 0,
 ) -> dict:
     """Start `command` as a background systemd --user unit and report its progress into
     this chat. Use it for training runs, scrapes, renders, builds — work that takes
     minutes or hours — instead of a blocking terminal call or a background terminal
-    job (which dies with the gateway and is capped at 4 GiB). The command runs under
-    `/bin/bash -c` in `workdir` (default: this conversation's directory); give an
-    absolute interpreter path (e.g. a conda env python) since a login shell's PATH
-    applies. `name` is the short handle used by the other tools (default: job-xxxx).
-    `log` is the output file (default: the plugin's own logs directory) — stdout and
-    stderr are appended there. `every` is the progress interval in seconds (default:
-    the profile's `progress_every` setting, 180). Returns the job record; one chat
-    line is posted/edited every interval and a final line when the job exits.
+    job (which dies with the gateway and is capped at 4 GiB). The launch runs through
+    Hermes's terminal tool, so the terminal command guards and approval prompt apply
+    (the launch is a `bash -c` shell command, so Hermes's shell-flag rule asks for
+    approval); the command itself then goes to `/bin/bash -c` unchanged in `workdir`
+    (default: this conversation's directory); give an absolute interpreter path (e.g.
+    a conda env python) since a login shell's PATH applies. `name` is the short handle
+    used by the other tools (default: job-xxxx). stdout and stderr go to a new log
+    file the plugin creates for the job in its own logs directory. `every` is the
+    progress interval in seconds (default: the profile's `progress_every` setting,
+    180). Returns the job record; one chat line is posted/edited every interval and a
+    final line when the job exits.
     """
     try:
         services = ctx.services
@@ -57,7 +59,7 @@ def kiln_start(
         step = max(MIN_EVERY, step)
         cwd = ctx.session.cwd or ""
         rec = core.start(services, command, name=name, workdir=workdir,
-                         log=log, every=step, cwd=cwd)
+                         every=step, cwd=cwd)
     except ValueError as exc:
         return ToolError(str(exc))
     _spawn_ticker(ctx, rec["name"], step)

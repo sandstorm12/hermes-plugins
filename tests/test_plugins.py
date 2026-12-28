@@ -7,6 +7,7 @@ Run with Hermes's own Python, e.g.:
 import importlib.util
 import json as _json
 import sqlite3
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -374,19 +375,44 @@ def test_journal():
         print("bad date:", bad)
 
 
+class _TerminalTool:
+    """ToolsService double: runs the terminal command in bash like the local backend."""
+
+    def __init__(self):
+        self.calls = []
+
+    def call(self, name, args):
+        self.calls.append((name, dict(args)))
+        if name != "terminal":
+            return {"error": f"Tool {name!r} is not available to this call"}
+        command = str(args.get("command") or "")
+        if "rm -rf /" in command:
+            return {"output": "", "exit_code": -1, "status": "blocked",
+                    "error": "BLOCKED (hardline): recursive delete of root filesystem."}
+        res = subprocess.run(["/bin/bash", "-c", command], capture_output=True,
+                             text=True, timeout=60)
+        return {"output": res.stdout + res.stderr, "exit_code": res.returncode}
+
+
 def test_kiln():
     mod = load_pkg("kiln")
     if mod.core.check_systemd():
         print("kiln: skipped (no systemd --user session)")
         return
     mod.MIN_EVERY = 1
-    fs = FakeServices(session=FakeSession("s1", key="k1", origin=ORIGIN))
+    terminal = _TerminalTool()
+    fs = FakeServices(session=FakeSession("s1", key="k1", origin=ORIGIN), tools=terminal)
     with TestHost(mod.plugin, services=fs) as host:
         res = host.call_tool("kiln_start", {
             "command": "for i in 1 2 3 4; do echo step $i; sleep 1; done",
             "name": "run1", "workdir": "/tmp", "every": 1})
         print("kiln start:", res["unit"], res["state"])
         assert res["state"] == "running"
+        assert terminal.calls and terminal.calls[0][0] == "terminal", terminal.calls
+        assert "for i in 1 2 3 4" in terminal.calls[0][1]["command"]
+        logp = Path(res["log"])
+        assert logp.is_file() and logp.name == f"{res['unit']}.log", res["log"]
+        assert logp.parent == Path(fs.data_dir) / "logs", res["log"]
         time.sleep(1.2)
         posts = list(fs.session.posts.values())
         print("kiln posts:", posts)
@@ -411,6 +437,29 @@ def test_kiln():
         print("kiln stopped:", st2["state"], st2["stopped"])
         assert st2["state"] == "done" and st2["stopped"]
         assert host.call_tool("kiln_list", {})["jobs"] == []
+        # The command text reaches bash unchanged (nothing appended) and the exit
+        # code comes from systemd's ExecMainStatus.
+        res3 = host.call_tool("kiln_start", {
+            "command": "printf '%s\\n' \"a b 'c' %h\"; echo 'literal %n'; exit 3",
+            "name": "run3", "workdir": "/tmp", "every": 1})
+        assert res3["state"] == "running", res3
+        for _ in range(40):
+            st3 = host.call_tool("kiln_status", {"name": "run3"})
+            if st3["state"] == "done":
+                break
+            time.sleep(0.2)
+        print("kiln literal:", st3["state"], st3["exit_code"])
+        assert st3["state"] == "done" and st3["exit_code"] == 3, st3
+        text3 = host.call_tool("kiln_log", {"name": "run3"})["text"]
+        assert "a b 'c' %h" in text3 and "literal %n" in text3, text3
+        # A launch the terminal tool refuses (status blocked) is not started.
+        bad = host.call_tool("kiln_start", {"command": "rm -rf /", "name": "bad",
+                                            "workdir": "/tmp"})
+        print("kiln blocked:", getattr(bad, "message", bad)[:80])
+        assert "BLOCKED" in getattr(bad, "message", ""), bad
+        names = [j["name"] for j in host.call_tool("kiln_list", {"include_done": True})["jobs"]]
+        assert "bad" not in names, names
+        assert any(c[0] == "terminal" for c in terminal.calls)
     import tempfile
     tmp = Path(tempfile.mkdtemp(prefix="kiln-test-")) / "progress.log"
     tmp.write_text("one\n 10%|#  | 1/10\r 50%|## | 5/10 [00:05]\r", encoding="utf-8")

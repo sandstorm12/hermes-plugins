@@ -18,6 +18,7 @@ SYSTEMCTL = "systemctl"
 _ACTIVE = ("active", "activating", "deactivating", "reloading")
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _LOCK = threading.Lock()
+_REFRESH_LOCK = threading.Lock()
 
 
 def _run(argv, timeout=30):
@@ -49,13 +50,39 @@ def _jobs_file(services) -> Path:
     return _dir(services) / "jobs.json"
 
 
+def _job_log_file(services, rec: dict) -> str:
+    """*rec*'s log path when it is the file this plugin created for that job, else "".
+
+    Only ``logs/<unit>.log`` under the plugin's own data directory counts: a record
+    that points anywhere else (an older job started with a custom path, or a
+    hand-edited jobs.json) gives no path to read.
+    """
+    path = rec.get("log")
+    unit = rec.get("unit") or ""
+    if not path or not unit:
+        return ""
+    try:
+        logs = (Path(services.data_dir) / "logs").resolve()
+        p = Path(path).resolve()
+    except OSError:
+        return ""
+    if p.parent != logs or p.name != f"{unit}.log":
+        return ""
+    return str(p)
+
+
 def _load(services) -> dict:
     try:
         with open(_jobs_file(services), encoding="utf-8") as fh:
             data = json.load(fh)
-        return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
+    if not isinstance(data, dict):
+        return {}
+    for rec in data.values():
+        if isinstance(rec, dict) and rec.get("log") and not _job_log_file(services, rec):
+            rec["log"] = ""
+    return data
 
 
 def load(services) -> dict:
@@ -79,47 +106,133 @@ def _new_unit(name: str) -> str:
     return f"kiln-{_slug(name)}-{secrets.token_hex(2)}"
 
 
-def unit_state(unit: str) -> str:
+def _one_line(text: str, limit: int = 120) -> str:
+    return " ".join((text or "").split())[:limit]
+
+
+def _sd_path(path) -> str:
+    """A path for a systemd unit property: ``%`` starts a specifier there."""
+    return str(path).replace("%", "%%")
+
+
+def launch_command(unit: str, name: str, logp: Path, wd: Path, command: str) -> str:
+    """The terminal command that starts the job's unit.
+
+    ``systemd-run`` receives *command* as one argv element for ``/bin/bash -c``, so
+    the text reaches bash unchanged; ``shlex.quote`` keeps every argv element exact
+    through the shell that runs this line.
+    """
+    argv = [
+        SYSTEMD_RUN, "--user", f"--unit={unit}", "--remain-after-exit",
+        f"--description=kiln: {_one_line(name)}",
+        f"--property=StandardOutput=append:{_sd_path(logp)}",
+        f"--property=StandardError=append:{_sd_path(logp)}",
+        f"--property=WorkingDirectory={_sd_path(wd)}",
+        "--", "/bin/bash", "-c", command,
+    ]
+    return " ".join(shlex.quote(arg) for arg in argv)
+
+
+def _terminal(services, text: str) -> dict:
+    """Run *text* through Hermes's terminal tool and return its result envelope.
+
+    The terminal tool is Hermes's own command path: pre-tool policy hooks, the
+    hardline floor, user deny rules, the allowlist, dangerous-pattern detection,
+    smart approval and the human approval prompt all run before the command does,
+    and the configured terminal backend runs it.
+    """
+    try:
+        result = services.tools.call("terminal", {"command": text, "timeout": 120})
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(
+            "kiln: Hermes's terminal tool is not available in this call "
+            f"({exc}); kiln_start launches jobs through it") from None
+    if isinstance(result, str):
+        try:
+            result = json.loads(result)
+        except ValueError:
+            return {"output": result, "exit_code": None}
+    if not isinstance(result, dict):
+        raise ValueError("kiln: Hermes's terminal tool returned no result")
+    return result
+
+
+def start_launch(services, unit: str, name: str, logp: Path, wd: Path,
+                 command: str) -> None:
+    """Ask Hermes's terminal tool to start the unit; raise ValueError on refusal."""
+    launch = launch_command(unit, name, logp, wd, command)
+    # The outer bash -c is the model command's shell-command payload to the guard:
+    # Hermes's command policy reads it (and the systemd-run line that runs it) before
+    # anything starts, and prompts for approval like any flagged terminal command.
+    result = _terminal(services, "bash -c " + shlex.quote(launch))
+    status = str(result.get("status") or "")
+    if status in ("blocked", "pending_approval", "approval_required", "error"):
+        message = result.get("message") or result.get("error") or "the terminal tool refused the launch"
+        raise ValueError(str(message))
+    code = result.get("exit_code")
+    if code != 0:
+        detail = str(result.get("error") or result.get("output") or "").strip()[:300]
+        if "not available to this call" in detail:
+            raise ValueError(
+                "kiln: the terminal tool is not available in this call; "
+                "kiln_start launches jobs through it")
+        raise ValueError(f"systemd-run failed: {detail or 'no output'}")
+
+
+def unit_facts(unit: str) -> dict:
+    """The systemd facts about *unit* kiln reads, in one ``systemctl show`` call."""
     try:
         res = _run([SYSTEMCTL, "--user", "show", unit,
-                    "--property=ActiveState", "--value"], timeout=10)
+                    "--property=LoadState,ActiveState,SubState,ExecMainStatus,Result"],
+                   timeout=10)
     except (OSError, subprocess.SubprocessError):
-        return ""
-    return (res.stdout or "").strip() if res.returncode == 0 else ""
-
-
-def is_active(unit: str) -> bool:
-    return unit_state(unit) in _ACTIVE
-
-
-def unit_exit(unit: str) -> int | None:
-    try:
-        res = _run([SYSTEMCTL, "--user", "show", unit,
-                    "--property=ExecMainStatus,Result"], timeout=10)
-    except (OSError, subprocess.SubprocessError):
-        return None
+        return {}
     vals = {}
     for line in (res.stdout or "").splitlines():
         if "=" in line:
             key, value = line.split("=", 1)
             vals[key.strip()] = value.strip()
-    if "ExecMainStatus" not in vals:
-        return None
+    return vals
+
+
+def outcome(unit: str) -> tuple[bool, int | None]:
+    """``(still running, exit code)`` for *unit* from one query.
+
+    kiln starts the unit with ``--remain-after-exit`` so systemd keeps it after the
+    command ends: a clean exit is ActiveState=active / SubState=exited with
+    ExecMainStatus 0, a failure is ActiveState=failed. Without it a successful
+    transient unit is unloaded at once and its exit cannot be read.
+    """
+    vals = unit_facts(unit)
+    state = vals.get("ActiveState") or ""
+    substate = vals.get("SubState") or ""
+    if state in _ACTIVE and substate not in ("exited", "dead"):
+        return True, None
+    if vals.get("LoadState") in ("not-found", "") or "ExecMainStatus" not in vals:
+        return False, None
     try:
         code = int(vals["ExecMainStatus"] or 0)
     except ValueError:
-        return None
+        return False, None
     result = vals.get("Result") or ""
     if result == "signal":
-        return 128 + code
+        return False, 128 + code
     if result in ("success", "exit-code"):
-        return code
-    return None
+        return False, code
+    return False, None
+
+
+def is_active(unit: str) -> bool:
+    return outcome(unit)[0]
 
 
 def read_rc(rec: dict) -> int | None:
+    """Exit code from the rc file older kiln versions wrote beside the log."""
+    rc = rec.get("rc")
+    if not rc:
+        return None
     try:
-        text = Path(rec.get("rc") or "").read_text().strip()
+        text = Path(rc).read_text().strip()
     except OSError:
         return None
     try:
@@ -129,12 +242,11 @@ def read_rc(rec: dict) -> int | None:
 
 
 def start(services, command: str, name: str = "", workdir: str = "",
-          log: str = "", every: int = 180, cwd: str = "") -> dict:
+          every: int = 180, cwd: str = "") -> dict:
     err = check_systemd()
     if err:
         raise ValueError(err)
-    command = (command or "").strip()
-    if not command:
+    if not (command or "").strip():
         raise ValueError("empty command")
     name = (name or "").strip() or f"job-{secrets.token_hex(2)}"
     jobs = load(services)
@@ -145,38 +257,44 @@ def start(services, command: str, name: str = "", workdir: str = "",
     wd = Path(workdir or cwd or Path.home()).expanduser()
     if not wd.is_dir():
         raise ValueError(f"workdir is not a directory: {wd}")
-    unit = _new_unit(name)
     d = _dir(services)
-    logp = Path(log).expanduser() if log else d / "logs" / f"{unit}.log"
-    logp.parent.mkdir(parents=True, exist_ok=True)
-    rcp = d / "logs" / f"{unit}.rc"
-    script = command + f"\nprintf '%s' \"$?\" > {shlex.quote(str(rcp))}\n"
-    argv = [
-        SYSTEMD_RUN, "--user", f"--unit={unit}",
-        f"--description=kiln: {name}"[:200],
-        f"--property=StandardOutput=append:{logp}",
-        f"--property=StandardError=append:{logp}",
-        f"--property=WorkingDirectory={wd}",
-        "--", "/bin/bash", "-c", script,
-    ]
-    res = _run(argv)
-    if res.returncode != 0:
-        detail = (res.stderr or res.stdout or "").strip()[:300]
-        raise ValueError(f"systemd-run failed: {detail}")
-    rec = {
-        "name": name,
-        "unit": unit,
-        "command": command,
-        "log": str(logp),
-        "rc": str(rcp),
-        "workdir": str(wd),
-        "started": time.time(),
-        "every": int(every),
-        "state": "running",
-        "exit_code": None,
-        "ended": None,
-        "stopped": False,
-    }
+    rec = None
+    last_err = ""
+    for _ in range(5):
+        unit = _new_unit(name)
+        logp = d / "logs" / f"{unit}.log"
+        try:
+            # A file created for this job alone; never appended to an existing one.
+            fd = os.open(logp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            continue
+        os.close(fd)
+        try:
+            start_launch(services, unit, name, logp, wd, command)
+            rec = {
+                "name": name,
+                "unit": unit,
+                "command": command,
+                "log": str(logp),
+                "workdir": str(wd),
+                "started": time.time(),
+                "every": int(every),
+                "state": "running",
+                "exit_code": None,
+                "ended": None,
+                "stopped": False,
+            }
+            break
+        except ValueError as exc:
+            last_err = str(exc)
+            try:
+                logp.unlink()
+            except OSError:
+                pass
+            if "already exists" not in last_err:
+                break
+    if rec is None:
+        raise ValueError(last_err or "systemd-run failed")
     jobs[name] = rec
     with _LOCK:
         _save(services, jobs)
@@ -197,29 +315,43 @@ def get(services, name: str) -> dict | None:
 
 
 def refresh(services, rec: dict) -> dict:
-    if rec.get("state") == "done":
-        return rec
-    unit = rec.get("unit", "")
-    rc = read_rc(rec)
-    active = is_active(unit)
-    if rc is None and not active and time.time() - rec.get("started", 0) < 5:
-        return rec
-    if rc is None and active:
-        return rec
-    if rc is None:
-        rc = unit_exit(unit)
-    rec["exit_code"] = rc
-    rec["ended"] = time.time()
-    rec["state"] = "done"
+    """Bring *rec* up to date; concurrent callers (ticker + kiln_status) serialize.
+
+    One caller reads the unit's exit status once and saves the done record; a
+    second caller re-reads the store under the lock and sees it done, so it never
+    reads the unloaded unit (whose ``systemctl show`` defaults would say exit 0).
+    """
+    with _REFRESH_LOCK:
+        return _refresh(services, rec)
+
+
+def _refresh(services, rec: dict) -> dict:
     jobs = load(services)
-    jobs[rec["name"]] = rec
+    cur = jobs.get(rec.get("name") or "")
+    if not isinstance(cur, dict):
+        cur = rec
+    if cur.get("state") == "done":
+        return cur
+    unit = cur.get("unit", "")
+    rc = read_rc(cur)
+    active, code = outcome(unit)
+    if rc is None and code is None:
+        if active or time.time() - cur.get("started", 0) < 5:
+            return cur
+    if rc is None:
+        rc = code
+    cur["exit_code"] = rc
+    cur["ended"] = time.time()
+    cur["state"] = "done"
+    jobs[cur["name"]] = cur
     with _LOCK:
         _save(services, jobs)
-    try:
-        _run([SYSTEMCTL, "--user", "reset-failed", unit], timeout=10)
-    except (OSError, subprocess.SubprocessError):
-        pass
-    return rec
+    for action in ("stop", "reset-failed"):
+        try:
+            _run([SYSTEMCTL, "--user", action, unit], timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return cur
 
 
 def stop(services, name: str) -> dict:

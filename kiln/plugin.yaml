@@ -1,5 +1,5 @@
 name: kiln
-version: 0.1.0
+version: 0.2.0
 description: "Long-running commands in their own systemd --user units, with one live progress line (elapsed, last log line, GPU) edited in place in the chat and a final exit line."
 author: sandstorm12
 license: MIT

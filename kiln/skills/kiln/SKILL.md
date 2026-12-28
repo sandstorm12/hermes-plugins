@@ -29,8 +29,12 @@ Tools (toolset `kiln`): `kiln_start`, `kiln_status`, `kiln_log`, `kiln_stop`,
 
 ## How to Use
 
-- `kiln_start(command="…", name="actor", workdir="/path/to/repo")` — returns
-  the job record at once. `name` is your handle; without it the job is
+- `kiln_start(command="…", name="actor", workdir="/path/to/repo")` — launches
+  through Hermes's terminal tool, so the terminal command guard and approval
+  prompt apply (the launch is a `bash -c` command, so Hermes's shell-flag rule
+  asks for approval on first use), then returns the job record at once. A
+  command the guard refuses or the user denies is not started; report its
+  message to the user. `name` is your handle; without it the job is
   `job-xxxx`. `every` sets the progress interval in seconds (default 180).
 - In a gateway-hosted chat (Telegram, Discord, ...) the plugin posts one line
   into this conversation every interval and edits it in place:
@@ -46,14 +50,14 @@ Tools (toolset `kiln`): `kiln_start`, `kiln_status`, `kiln_log`, `kiln_stop`,
 ## Command Shape
 
 The command runs under `/bin/bash -c` in `workdir` (default: the
-conversation's directory), with the login environment — a conda env is not
-activated for you. Name an absolute interpreter:
+conversation's directory), unchanged, with the login environment — a conda
+env is not activated for you. Name an absolute interpreter:
 
     kiln_start(command="env -u PYTHONPATH /home/<user>/miniconda3/envs/<env>/bin/python -u train.py --config cfg.yaml", name="train", workdir="<repo>")
 
 Long runs should print progress (a tqdm bar) — the last log line is what the
-chat line shows. `log="…"` overrides the output file (default: the plugin's
-data dir, `logs/<unit>.log`).
+chat line shows. The output goes to a new log file the plugin creates for
+the job (`logs/<unit>.log` in its data dir); there is no `log` option.
 
 ## After a Gateway Restart
 
