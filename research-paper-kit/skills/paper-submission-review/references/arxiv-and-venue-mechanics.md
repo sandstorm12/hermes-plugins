@@ -42,16 +42,22 @@ submission; policies and dates change.
 ## Verifying a template fix (no local TeX)
 
 The host has no `pdflatex`; a static tectonic binary compiles the official kit in seconds and
-fetches missing packages on demand.
+fetches missing TeX packages on demand. Both the binary and those package downloads are network
+downloads: **ask the user first** and only then download. Use the pinned version below, not a
+"latest" link.
 
 1. Unzip the year's official style kit (linked from the venue's Author Guidelines; ICLR 2027:
-   `https://media.iclr.cc/Conferences/ICLR2027/iclr-2027-style-files.zip`).
-2. Get tectonic: the `tectonic-<ver>-x86_64-unknown-linux-musl.tar.gz` asset from the
-   tectonic-typesetting/tectonic GitHub releases, `tar xzf`, `./tectonic --version`.
+   `https://media.iclr.cc/Conferences/ICLR2027/iclr-2027-style-files.zip`) — ask before
+   downloading it too.
+2. Get tectonic **0.17.0**: the `tectonic-0.17.0-x86_64-unknown-linux-musl.tar.gz` asset from the
+   `tectonic@0.17.0` release of tectonic-typesetting/tectonic
+   (`sha256 8533d07f9ccbd7a65824b9e0459041bca34af1eb33daba48f59215593753a3b7` — verify it),
+   `tar xzf`, `./tectonic --version`.
 3. Minimal doc beside the `.sty`: `\documentclass{article}`,
    `\usepackage{iclr2027_conference,times}`, the real `\title` and `\author`,
    `\iclrfinalcopy`, `\begin{document}`, `\maketitle`, the fix (`\lhead{}`), a short body and
-   a `\newpage`. Compile: `./tectonic -X compile test.tex`.
+   a `\newpage`. Compile: `./tectonic -X compile test.tex` (the first compile downloads the TeX
+   packages it needs — confirm the user agreed to that).
 4. `pdftotext test.pdf - | grep -nE 'Published|ICLR|Under review|Anonymous'` must print nothing,
    with author names and page numbers still present. Check page 1 as well as page 2 — the
    page-1 header is set by `\maketitle`, so a fix applied after that page ships leaves the

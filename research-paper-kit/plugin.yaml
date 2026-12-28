@@ -1,5 +1,5 @@
 name: research-paper-kit
-version: 0.1.0
+version: 0.1.1
 description: "Research-paper workflow skills for Hermes: pre-submission review, venue conversion (ICLR <-> ICML), revision planning from reviews, related-work snowballing, ablation planning. Skills only — no tools, no network, no storage."
 author: sandstorm12
 license: MIT

@@ -1,5 +1,5 @@
 name: hermes-journal
-version: 0.1.0
+version: 0.1.1
 description: "Daily journal: one Markdown note per day from the profile's stored sessions (journal_recap tool) — read-only over the session store, one local file, no network."
 author: sandstorm12
 license: MIT

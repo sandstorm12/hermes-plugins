@@ -2,7 +2,7 @@
 name: related-work
 description: "Related work snowballing and novelty collision checks."
 version: 1.0.0
-author: Hermes Agent
+author: Clarisse
 license: MIT
 platforms: [linux, macos, windows]
 metadata:

@@ -34,6 +34,18 @@ hermes cron add --name "Nightly journal" --schedule "55 23 * * *" \
   --prompt "Call journal_recap for today (write=True) and reply with the path."
 ```
 
+## Reading the day and preserving existing notes
+
+- **The whole day, not the newest page.** Sessions are read page by page (newest
+  activity first) until the day is covered, so a day older than the newest page
+  of sessions is still found.
+- **Existing daily notes are kept.** The recap lives between
+  `<!-- hermes-journal:start -->` and `<!-- hermes-journal:end -->` markers in the
+  note. A later run refreshes only that block; anything you wrote outside the
+  markers stays. A file without the markers is never modified (the call returns
+  `preserved: true` and the note as it is), and an empty recap never replaces a
+  note that has content.
+
 ## What it touches
 
 - **Reads** the serving profile's session store through Hermes's own session

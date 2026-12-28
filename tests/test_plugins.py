@@ -338,9 +338,13 @@ def test_bubble():
 class _FakeSessions:
     def __init__(self, items):
         self.items = list(items)
+        self.calls = []
 
     def list(self, **kw):
-        return tuple(self.items)[: int(kw.get("limit", 20))]
+        limit = int(kw.get("limit", 20))
+        offset = int(kw.get("offset", 0))
+        self.calls.append((limit, offset))
+        return tuple(self.items)[offset:offset + limit]
 
 
 def test_research_kit():
@@ -372,6 +376,41 @@ def test_journal():
         assert "markdown" in res2 and "path" not in res2
         bad = host.call_tool("journal_recap", {"date": "nope"})
         print("bad date:", bad)
+
+    # a day beyond the newest page is found by paging, and an existing
+    # daily note is never replaced or rewritten
+    local = _dt.datetime.now().astimezone().tzinfo
+    old_day = _dt.date.today() - _dt.timedelta(days=7)
+    noon = _dt.datetime(old_day.year, old_day.month, old_day.day, 12, tzinfo=local).timestamp()
+    recent = [SessionInfo(f"r{i}", "cli", f"recent {i}", "m", now - 3600 + i, now - 3000 + i, 2, 0)
+              for i in range(120)]
+    old = SessionInfo("d7", "cli", "week-ago session", "m", noon - 600, noon + 600, 5, 1)
+    fake_sessions = _FakeSessions(recent + [old])
+    fs2 = FakeServices(sessions=fake_sessions)
+    with TestHost(plugin, services=fs2) as host:
+        res = host.call_tool("journal_recap", {"date": old_day.isoformat()})
+        print("paged journal:", {k: res.get(k) for k in ("date", "sessions", "path")},
+              "pages:", fake_sessions.calls)
+        assert res["sessions"] == 1 and "week-ago session" in res["markdown"]
+        assert fake_sessions.calls[0] == (100, 0) and fake_sessions.calls[-1][1] > 0
+        note = Path(res["path"])
+        assert note.is_file() and "week-ago session" in note.read_text(encoding="utf-8")
+
+        # a note the plugin did not write is preserved as it is
+        own_day = _dt.date.today() - _dt.timedelta(days=2)
+        own_note = note.parent / f"{own_day.isoformat()}.md"
+        own_note.write_text("My own daily note.\n", encoding="utf-8")
+        res_own = host.call_tool("journal_recap", {"date": own_day.isoformat()})
+        print("preserved user note:", res_own.get("preserved"))
+        assert res_own.get("preserved") is True
+        assert own_note.read_text(encoding="utf-8") == "My own daily note.\n"
+
+        # text outside the plugin's markers survives a refresh
+        note.write_text(note.read_text(encoding="utf-8") + "\nmy addendum\n", encoding="utf-8")
+        host.call_tool("journal_recap", {"date": old_day.isoformat()})
+        text = note.read_text(encoding="utf-8")
+        assert "my addendum" in text and "week-ago session" in text
+        assert text.count("<!-- hermes-journal:start -->") == 1
 
 
 def test_kiln():

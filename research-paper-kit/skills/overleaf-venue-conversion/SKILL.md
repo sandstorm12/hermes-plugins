@@ -33,7 +33,7 @@ When asked for a copy of a paper in another venue's format: make a NEW Overleaf 
 - Default icml2027 is blind mode (line numbers, Anonymous); `\usepackage[accepted]{icml2027}` for camera-ready.
 
 ## Verify (real pdfLaTeX, not tectonic)
-- Build in a scratch dir with `docker run --rm -v ...:/work -w /work texlive/texlive:latest`: pdflatex -> bibtex -> pdflatex x2. Tectonic hides errors (e.g. `\theHalgorithm`).
+- Build in a scratch dir with a pinned TeX Live image, `texlive/texlive:TL2025-historic` (not `:latest`, whose content changes): `docker run --rm -v ...:/work -w /work texlive/texlive:TL2025-historic`, pdflatex -> bibtex -> pdflatex x2. Tectonic hides errors (e.g. `\theHalgorithm`). Ask the user before pulling the image — a multi-GB download.
 - Gates: `grep -c '^!' = 0`; `grep -c Overfull = 0`; `pdfinfo` Pages; `pdftotext -layout` to see the References page vs the page limit.
 - Fill check: `pdftotext -bbox` -> parse per-page word boxes; per column take max yMax of body words excluding pure-digit words (line-number ruler, page number); full column ~717–721 pt, much lower = float pile or short column.
 - Render with `pdftoppm -png -r 100` and LOOK at the pages (vision) — the log alone misses stretched gaps.

@@ -35,6 +35,14 @@ skill_view("research-paper-kit:overleaf-venue-conversion")
   agent's normal tools, not plugin code.
 - **Storage / secrets / env:** none.
 
+## Credits and licence
+
+`ablation-planner` is adapted from the `ablation-planner` skill in
+[wanshuiyin/Auto-claude-code-research-in-sleep](https://github.com/wanshuiyin/Auto-claude-code-research-in-sleep)
+(MIT License, Copyright (c) 2026 wanshuiyin); the upstream licence text is in
+`skills/ablation-planner/LICENSE`. The other skills and this plugin are MIT,
+Copyright (c) 2026 sandstorm12.
+
 ## Why these five
 
 They are the workflow a paper actually goes through after the first draft: check
