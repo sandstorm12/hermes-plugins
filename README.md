@@ -32,7 +32,8 @@ hermes plugins install sandstorm12/hermes-plugins#live-status-bubble --enable
 hermes plugins install sandstorm12/hermes-plugins#visual-memory --enable --yes-deps
 ```
 
-`visual-memory` needs its face models after install (~180 MB, sha256-verified):
+`visual-memory` needs its face models after install (downloads the ~289 MB buffalo_l
+archive, keeps two models ~180 MB, sha256-verified):
 
 ```
 hermes visual-memory fetch-models

@@ -11,7 +11,7 @@ import logging
 from pathlib import Path
 
 from hermes_sdk import CliArgument, CliResult, HookContext, Plugin, ToolCall, ToolError
-from hermes_sdk.hooks import AddContext, ToolProposed, TurnInput, tool, turn
+from hermes_sdk.hooks import AddContext, ToolFinished, TurnInput, tool, turn
 from pydantic import BaseModel
 
 from . import core, embeddings, faces, runtime, scanner, tagging
@@ -264,13 +264,14 @@ def _remember_turn_context(ctx: HookContext, event: TurnInput) -> AddContext | N
     return None
 
 
-@plugin.on(tool.observe_call)
-def _remember_what_the_agent_sees(ctx: HookContext, event: ToolProposed) -> None:
-    """Queue every local image opened with vision_analyze; the worker remembers it (source "seen").
+@plugin.on(tool.finished)
+def _remember_what_the_agent_sees(ctx: HookContext, event: ToolFinished) -> None:
+    """Queue a local image that vision_analyze read successfully and the read policy permits;
+    the worker remembers it (source "seen").
 
     Only a cheap queue insert happens here: hashing, thumbnails, ONNX and DB work run in the worker.
     """
-    if event.tool_name != "vision_analyze":
+    if event.tool_name != "vision_analyze" or event.status != "ok":
         return
     args = event.args or {}
     image_url = args.get("image_url")
@@ -278,7 +279,12 @@ def _remember_what_the_agent_sees(ctx: HookContext, event: ToolProposed) -> None
         return
     if image_url.startswith(("http://", "https://", "data:")):
         return
-    path = Path(image_url).expanduser()
+    path = Path(image_url).expanduser().resolve()
+    try:
+        if ctx.services.policy.check_read(str(path)):
+            return
+    except Exception:  # fail closed: no policy answer means no capture
+        return
     if not path.is_file():
         return
     try:
@@ -307,7 +313,7 @@ def _cli_status(ctx, args) -> str:
     return "\n".join(lines)
 
 
-@plugin.cli_command("visual-memory fetch-models", description="Download the face-recognition models (~180 MB)")
+@plugin.cli_command("visual-memory fetch-models", description="Download the face-recognition models (buffalo_l archive ~289 MB, keeps ~180 MB)")
 def _cli_fetch_models(ctx, args) -> "str | CliResult":
     target = runtime.data_dir(ctx.services) / "models"
     try:

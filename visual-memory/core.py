@@ -21,6 +21,21 @@ def _place_name(conn, place_id) -> str:
     return row["name"] if row else ""
 
 
+def _permitted_path(services, path: str) -> Path:
+    """Resolve *path* and refuse it unless the SDK read policy allows reading it.
+
+    Fail closed: a missing policy service or an error from it is a refusal.
+    """
+    resolved = Path(str(path)).expanduser().resolve()
+    try:
+        refusal = services.policy.check_read(str(resolved))
+    except Exception as exc:  # no policy answer means no read
+        raise ValueError(f"cannot verify read permission for {resolved}: {exc}") from exc
+    if refusal:
+        raise ValueError(refusal)
+    return resolved
+
+
 def image_record(conn, services, image_id: int) -> dict | None:
     row = conn.execute("SELECT * FROM images WHERE id=?", (image_id,)).fetchone()
     if row is None:
@@ -242,7 +257,7 @@ def remember_image(
     """Store an image (copy + dedupe), apply faces/people/place/tags and queue tagging."""
     settings = runtime.settings_of(services)
     data_dir = runtime.data_dir(services)
-    src = Path(str(path)).expanduser()
+    src = _permitted_path(services, path)
     if not src.is_file():
         raise ValueError(f"no such image file: {path}")
     sha = library.sha256_file(src)

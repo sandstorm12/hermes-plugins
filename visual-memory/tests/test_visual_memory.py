@@ -12,9 +12,10 @@ from pathlib import Path
 from PIL import Image
 
 from hermes_sdk import testing as T
+from hermes_sdk.hooks import tool as tool_hook
 from hermes_sdk.hooks import turn as turn_hook
 from hermes_sdk.services import Completion
-from hermes_sdk.snapshots import TurnInput
+from hermes_sdk.snapshots import ToolFinished, TurnInput
 
 PLUGIN_DIR = Path(__file__).resolve().parents[1]
 _MOD = None
@@ -50,8 +51,9 @@ def _responder(**kwargs):
     return Completion(text=json.dumps(data), model="fake", data=data)
 
 
-def _host(settings=None):
-    services = T.FakeServices(llm=T.FakeLlm(structured=_responder), settings=settings or {})
+def _host(settings=None, policy=None):
+    services = T.FakeServices(
+        llm=T.FakeLlm(structured=_responder), settings=settings or {}, policy=policy)
     return T.TestHost(_load().plugin, services=services)
 
 
@@ -230,6 +232,73 @@ def test_scanner_retries_transient_failures_only(tmp_path):
                 mod.core.remember_image = original
             # b.png (permanent failure) is not retried; a.png was remembered on the retry
             assert mod.scanner.scan_once(services) == 0
+            assert host.call_tool("visual_search", {})["count"] == 1
+
+    asyncio.run(scenario())
+
+
+def test_remember_refuses_a_path_the_read_policy_denies(tmp_path):
+    photo = _image(tmp_path / "secret.png")
+    denied = str(Path(photo).resolve())
+
+    async def scenario():
+        async with _host(policy=T.FakePolicy(denied_reads={denied})) as host:
+            out = host.call_tool("visual_remember", {"path": photo})
+            assert "Read denied" in getattr(out, "message", ""), out
+            assert host.call_tool("visual_search", {})["count"] == 0
+
+    asyncio.run(scenario())
+
+
+def test_scanner_stays_inside_the_scan_root(tmp_path):
+    scan_dir = tmp_path / "scan"
+    outside_dir = tmp_path / "outside"
+    scan_dir.mkdir()
+    outside_dir.mkdir()
+    outside = _image(outside_dir / "secret.png")
+    try:
+        (scan_dir / "escape.png").symlink_to(outside)
+    except OSError:
+        return  # no symlink support here
+    inside = _image(scan_dir / "inside.png")
+
+    async def scenario():
+        async with _host({"scan_dirs": []}) as host:
+            mod = _load()
+            services = host.services.to_services()
+            host.services.settings.set("scan_dirs", [str(scan_dir)])
+            assert mod.scanner.scan_once(services) == 1
+            conn = mod.runtime.db(services)
+            try:
+                scanned = [r["path"] for r in conn.execute("SELECT path FROM scanned")]
+            finally:
+                conn.close()
+            assert str(Path(inside).resolve()) in scanned
+            assert str(Path(outside).resolve()) not in scanned
+            assert host.call_tool("visual_search", {})["count"] == 1
+
+    asyncio.run(scenario())
+
+
+def test_vision_hook_queues_only_successful_permitted_reads(tmp_path):
+    photo = _image(tmp_path / "seen.png")
+    denied_photo = _image(tmp_path / "denied.png")
+    denied = str(Path(denied_photo).resolve())
+
+    def finished(image_url, status="ok"):
+        return ToolFinished(
+            tool_name="vision_analyze", args={"image_url": image_url}, result="ok", status=status)
+
+    async def scenario():
+        async with _host(policy=T.FakePolicy(denied_reads={denied})) as host:
+            mod = _load()
+            services = host.services.to_services()
+            host.fire_hook(tool_hook.finished, finished(photo, status="error"))
+            host.fire_hook(tool_hook.finished, finished(photo, status="blocked"))
+            host.fire_hook(tool_hook.finished, finished(denied))
+            assert mod.scanner.drain_pending_paths(services) == 0
+            host.fire_hook(tool_hook.finished, finished(photo))
+            assert mod.scanner.drain_pending_paths(services) == 1
             assert host.call_tool("visual_search", {})["count"] == 1
 
     asyncio.run(scenario())

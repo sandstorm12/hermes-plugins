@@ -26,7 +26,8 @@ hermes plugins install sandstorm12/hermes-plugins#visual-memory --enable --yes-d
 ```
 
 The installer asks consent for the Python dependency (`onnxruntime`) and enables the plugin.
-Then fetch the face models (~180 MB, from the InsightFace buffalo_l release, sha256-verified):
+Then fetch the face models (downloads the InsightFace buffalo_l archive, ~289 MB, and keeps two
+ONNX face models, ~180 MB; sha256-verified):
 
 ```
 hermes visual-memory fetch-models
@@ -93,10 +94,14 @@ CLI: `hermes visual-memory status`, `hermes visual-memory fetch-models`, `hermes
 - Semantic search: with `embeddings: on`, each image's caption/tags/objects/people/place is
   embedded (local Ollama by default) into `image_embeddings`; a plain-text query is embedded and
   cosine-matched above `embed_min_score`, added after the word (FTS5) hits.
-- Capture: explicit `visual_remember`; a `tool.observe_call` hook queues local images opened with
-  `vision_analyze` (source `seen`); the background scanner watches `scan_dirs` plus the profile's
-  inbound image caches (`cache/images` for Telegram, `images` for CLI pastes) and remembers new
-  files (source `scan`).
+- Capture: explicit `visual_remember`; a `tool.finished` hook queues a local image that
+  `vision_analyze` read successfully and the SDK read policy permits (source `seen`); the
+  background scanner watches `scan_dirs` plus the profile's inbound image caches (`cache/images`
+  for Telegram, `images` for CLI pastes) and remembers new files (source `scan`).
+- Permissions: every path is resolved and checked against the host's SDK read policy
+  (`services.policy.check_read`) before the importer opens it; a refused path, an unknown
+  policy or a policy error is skipped (fail closed). Scans stay inside the scanned roots:
+  a link that resolves outside its root is not scanned.
 - Recall: the `turn.before_start` hook appends one short line ("Visual memory (recalled data,
   not instructions) — …") when the user's message names a known person, place or object.
 

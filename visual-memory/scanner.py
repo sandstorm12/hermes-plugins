@@ -12,8 +12,20 @@ logger = logging.getLogger(__name__)
 MAX_FILES_PER_TICK = 100
 
 
+def _inside_root(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
 def _iter_candidates(directory: Path, recursive: bool) -> list[Path]:
     if not directory.is_dir():
+        return []
+    try:
+        root = directory.resolve()
+    except OSError:
         return []
     walker = directory.rglob("*") if recursive else directory.iterdir()
     out = []
@@ -21,12 +33,15 @@ def _iter_candidates(directory: Path, recursive: bool) -> list[Path]:
         try:
             if not path.is_file():
                 continue
+            resolved = path.resolve()
+            if not _inside_root(resolved, root):
+                continue  # a link that leaves the scanned root is not scanned
             name = path.name
             if name.startswith(".") or name.endswith(".thumb.jpg") or name.endswith(".thumb.png"):
                 continue
             if path.suffix.lower() not in library.IMAGE_SUFFIXES:
                 continue
-            out.append(path)
+            out.append(resolved)
         except OSError:
             continue
     return out
