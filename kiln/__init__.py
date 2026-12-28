@@ -173,7 +173,17 @@ def _send(session, ccopy, box, text: str) -> bool:
             box["dead"] = True
             return False
         posted = ccopy.run(lambda: box["handle"].edit(text))
-        return bool(getattr(posted, "ok", False))
+        if getattr(posted, "ok", False):
+            box["handle"] = posted
+            return True
+        posted = ccopy.run(lambda: session.post(text))
+        if getattr(posted, "ok", False):
+            box["handle"] = posted
+            return True
+        logger.info("kiln: chat update refused: %s",
+                    getattr(posted, "error", ""))
+        box["dead"] = True
+        return False
     except Exception:
         logger.warning("kiln: chat update failed", exc_info=True)
         box["dead"] = True
