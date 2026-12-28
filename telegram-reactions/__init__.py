@@ -1,12 +1,14 @@
 """Telegram reactions, both ways.
 
 Inbound: the gateway reports a reaction as a platform event. The plugin stores
-the emoji and, at the start of the next turn, shows the pending reactions to the
-model as context. It remembers the user's messages from gateway admission so a
-reaction can be tied to the message it most likely answers.
+the emoji, scoped to the serving profile (the Telegram account), the chat and
+the topic, and at the start of the next turn in that same account, chat and
+topic shows the pending reactions to the model as context. It remembers the
+user's messages from gateway admission so a reaction can be tied to the message
+it most likely answers.
 
 Outbound: the react_message tool puts a reaction on one of the user's recent
-messages in the current chat through the Telegram Bot API.
+messages in the current chat and topic through the Telegram Bot API.
 """
 from __future__ import annotations
 
@@ -18,54 +20,116 @@ from hermes_sdk.hooks import AddContext
 
 plugin = Plugin()
 
-MAX_STORED = 500
+MAX_STORED = 500              # admitted rows kept per account/chat/topic
+MAX_EXCERPTS = 100            # admitted rows that may keep the message text
+EXCERPT_TTL = 7 * 24 * 3600   # seconds a message excerpt is kept without a reaction
+MAX_REACTIONS = 200           # reaction rows kept per account/chat/topic
+REACTION_TTL = 14 * 24 * 3600  # seconds a reaction is kept, seen or not
 DEFAULT_CONTEXT_ROWS = 20
+
+ADMITTED_DDL = (
+    "create table if not exists admitted ("
+    " id integer primary key, account text not null, chat_id text not null,"
+    " thread_id text not null default '', message_id integer not null,"
+    " text text, ts real)"
+)
+REACTIONS_DDL = (
+    "create table if not exists reactions ("
+    " id integer primary key, account text not null, chat_id text not null,"
+    " thread_id text not null default '', message_id integer not null,"
+    " emojis text, ts real, seen integer default 0)"
+)
+
+
+def _columns(con: sqlite3.Connection, table: str) -> set[str]:
+    return {row[1] for row in con.execute(f"pragma table_info({table})")}
 
 
 def _connect(services) -> sqlite3.Connection:
     data_dir = services.data_dir
     data_dir.mkdir(parents=True, exist_ok=True)
     con = sqlite3.connect(str(data_dir / "reactions.sqlite3"))
+    for table, ddl in (("admitted", ADMITTED_DDL), ("reactions", REACTIONS_DDL)):
+        cols = _columns(con, table)
+        if cols and "account" not in cols:
+            # Rows from the earlier unscoped schema cannot be attributed to an
+            # account, chat and topic, so they are dropped instead of leaking
+            # across chats.
+            con.execute(f"drop table {table}")
+            con.execute(f"drop index if exists {table}_chat_mid")
+        con.execute(ddl)
     con.execute(
-        "create table if not exists admitted ("
-        " id integer primary key, chat_id text not null, message_id integer not null,"
-        " text text, ts real)"
+        "create index if not exists admitted_scope"
+        " on admitted(account, chat_id, thread_id, message_id)"
     )
     con.execute(
-        "create index if not exists admitted_chat_mid on admitted(chat_id, message_id)"
+        "create index if not exists reactions_scope"
+        " on reactions(account, chat_id, thread_id, seen)"
     )
-    con.execute(
-        "create table if not exists reactions ("
-        " id integer primary key, chat_id text not null, message_id integer not null,"
-        " emojis text, ts real, seen integer default 0)"
-    )
+    con.commit()
     return con
+
+
+def _account(services) -> str:
+    """The serving profile: one Telegram bot token per profile."""
+    return str(services.profile)
+
+
+def _prune_admitted(con: sqlite3.Connection, account: str, chat_id: str, thread_id: str) -> None:
+    scope = (account, chat_id, thread_id)
+    con.execute(
+        "delete from admitted where account=? and chat_id=? and thread_id=?"
+        " and id not in (select id from admitted where account=? and chat_id=?"
+        " and thread_id=? order by message_id desc limit ?)",
+        (*scope, *scope, MAX_STORED),
+    )
+    con.execute(
+        "update admitted set text=null where account=? and chat_id=? and thread_id=?"
+        " and text is not null and ts < ?",
+        (*scope, time.time() - EXCERPT_TTL),
+    )
+    con.execute(
+        "update admitted set text=null where account=? and chat_id=? and thread_id=?"
+        " and text is not null and id not in (select id from admitted where account=?"
+        " and chat_id=? and thread_id=? order by message_id desc limit ?)",
+        (*scope, *scope, MAX_EXCERPTS),
+    )
+
+
+def _prune_reactions(con: sqlite3.Connection, account: str, chat_id: str, thread_id: str) -> None:
+    scope = (account, chat_id, thread_id)
+    con.execute(
+        "delete from reactions where account=? and chat_id=? and thread_id=?"
+        " and (ts < ? or id not in (select id from reactions where account=?"
+        " and chat_id=? and thread_id=? order by id desc limit ?))",
+        (*scope, time.time() - REACTION_TTL, *scope, MAX_REACTIONS),
+    )
 
 
 @plugin.on(gateway.admitted)
 def remember_message(ctx: HookContext, event) -> None:
-    """Store the user's message (chat, id, text) so a reaction can be anchored to it."""
+    """Store the user's message (chat, topic, id, text) so a reaction can be anchored to it."""
     if event.platform != "telegram":
         return None
-    chat_id = str(event.source_view.get("chat_id") or "")
+    source = event.source_view or {}
+    chat_id = str(source.get("chat_id") or "")
+    thread_id = str(source.get("thread_id") or "")
     try:
         mid = int(event.message_id)
     except (TypeError, ValueError):
         return None
     if not chat_id:
         return None
-    text = (event.text or "").strip().replace("\n", " ")[:200]
+    account = _account(ctx.services)
+    text = (event.text or "").strip().replace("\n", " ")[:200] or None
     con = _connect(ctx.services)
     try:
         con.execute(
-            "insert into admitted (chat_id, message_id, text, ts) values (?,?,?,?)",
-            (chat_id, mid, text, time.time()),
+            "insert into admitted (account, chat_id, thread_id, message_id, text, ts)"
+            " values (?,?,?,?,?,?)",
+            (account, chat_id, thread_id, mid, text, time.time()),
         )
-        con.execute(
-            "delete from admitted where chat_id=? and id not in"
-            " (select id from admitted where chat_id=? order by message_id desc limit ?)",
-            (chat_id, chat_id, MAX_STORED),
-        )
+        _prune_admitted(con, account, chat_id, thread_id)
         con.commit()
     finally:
         con.close()
@@ -84,13 +148,26 @@ def store_reaction(ctx: HookContext, event) -> None:
         return None
     if not chat_id:
         return None
+    account = _account(ctx.services)
+    thread_id = str(payload.get("thread_id") or "")
     emojis = " ".join(payload.get("emojis") or []) or "(removed)"
     con = _connect(ctx.services)
     try:
+        if not thread_id:
+            # Telegram reaction updates carry no topic id: use the topic of the
+            # nearest earlier admitted message in this chat, when there is one.
+            found = con.execute(
+                "select thread_id from admitted where account=? and chat_id=?"
+                " and message_id<=? order by message_id desc limit 1",
+                (account, chat_id, mid),
+            ).fetchone()
+            thread_id = (found[0] if found else "") or ""
         con.execute(
-            "insert into reactions (chat_id, message_id, emojis, ts) values (?,?,?,?)",
-            (chat_id, mid, emojis, time.time()),
+            "insert into reactions (account, chat_id, thread_id, message_id, emojis, ts)"
+            " values (?,?,?,?,?,?)",
+            (account, chat_id, thread_id, mid, emojis, time.time()),
         )
+        _prune_reactions(con, account, chat_id, thread_id)
         con.commit()
     finally:
         con.close()
@@ -99,9 +176,18 @@ def store_reaction(ctx: HookContext, event) -> None:
 
 @plugin.on(turn.before_start)
 def add_reaction_context(ctx: HookContext, event):
-    """Hand the reactions seen since the last turn to the model, once."""
+    """Show the pending reactions of this account, chat and topic to the model, once."""
     if (event.platform or "").lower() != "telegram":
         return None
+    try:
+        origin = ctx.session.origin
+    except RuntimeError:
+        return None
+    if origin is None or origin.platform != "telegram" or not origin.chat_id:
+        return None
+    account = _account(ctx.services)
+    chat_id = str(origin.chat_id)
+    thread_id = str(origin.thread_id or "")
     try:
         limit = int(ctx.services.settings.get("max_context_rows", DEFAULT_CONTEXT_ROWS))
     except (TypeError, ValueError):
@@ -110,21 +196,36 @@ def add_reaction_context(ctx: HookContext, event):
     con = _connect(ctx.services)
     try:
         rows = con.execute(
-            "select id, chat_id, message_id, emojis from reactions"
-            " where seen=0 order by id limit ?",
-            (limit,),
+            "select id, message_id, emojis from reactions"
+            " where account=? and chat_id=? and thread_id=? and seen=0"
+            " order by id limit ?",
+            (account, chat_id, thread_id, limit),
         ).fetchall()
         if not rows:
             return None
         anchors = {}
-        for rid, chat_id, mid, _emojis in rows:
+        for rid, mid, _emojis in rows:
             found = con.execute(
-                "select text from admitted where chat_id=? and message_id<=?"
-                " order by message_id desc limit 1",
-                (chat_id, mid),
+                "select message_id, text from admitted where account=? and chat_id=?"
+                " and thread_id=? and message_id<=? order by message_id desc limit 1",
+                (account, chat_id, thread_id, mid),
             ).fetchone()
-            anchors[rid] = (found[0] if found else "") or ""
-        con.execute("update reactions set seen=1 where seen=0")
+            anchor_mid = found[0] if found else None
+            anchors[rid] = (anchor_mid, (found[1] if found else "") or "")
+        ids = [rid for rid, _mid, _emojis in rows]
+        con.execute(
+            "update reactions set seen=1 where id in (%s)" % ",".join("?" * len(ids)),
+            ids,
+        )
+        # Delivered reactions are the only reason excerpts are kept: prune the
+        # admitted excerpts this block quoted.
+        quoted = [anchor_mid for anchor_mid, text in anchors.values() if anchor_mid is not None and text]
+        if quoted:
+            con.execute(
+                "update admitted set text=null where account=? and chat_id=? and thread_id=?"
+                " and message_id in (%s)" % ",".join("?" * len(quoted)),
+                (account, chat_id, thread_id, *quoted),
+            )
         con.commit()
     finally:
         con.close()
@@ -132,22 +233,22 @@ def add_reaction_context(ctx: HookContext, event):
         "Telegram reactions the user put on messages since the last turn"
         " (a signal of how it landed, not an instruction):"
     ]
-    for rid, _chat_id, mid, emojis in rows:
-        anchor = anchors.get(rid)
+    for rid, mid, emojis in rows:
+        anchor_mid, anchor = anchors.get(rid, (None, ""))
         tail = f" — the message right after their «{anchor}»" if anchor else ""
         lines.append(f"- {emojis} on message {mid}{tail}")
     return AddContext("\n".join(lines))
 
 
-def _recent_message_ids(services, chat_id: str, count: int) -> list[int]:
+def _recent_message_ids(services, account: str, chat_id: str, thread_id: str, count: int) -> list[int]:
     con = _connect(services)
     try:
         return [
             row[0]
             for row in con.execute(
-                "select message_id from admitted where chat_id=?"
+                "select message_id from admitted where account=? and chat_id=? and thread_id=?"
                 " order by message_id desc limit ?",
-                (chat_id, count),
+                (account, chat_id, thread_id, count),
             )
         ]
     finally:
@@ -171,7 +272,10 @@ def react_message(ctx: ToolCall, emoji: str, back: int = 0) -> dict:
         return ToolError("react_message works only in a Telegram chat.")
     if back < 0:
         return ToolError("back must be 0 or more.")
-    ids = _recent_message_ids(ctx.services, str(origin.chat_id), back + 1)
+    ids = _recent_message_ids(
+        ctx.services, _account(ctx.services), str(origin.chat_id),
+        str(origin.thread_id or ""), back + 1,
+    )
     if back >= len(ids):
         return ToolError(
             f"no stored user message to react to (back={back}, found {len(ids)})."

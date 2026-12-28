@@ -1,5 +1,5 @@
 name: telegram-reactions
-version: 0.2.0
+version: 0.3.0
 description: "Telegram reactions, both ways — the emoji the user puts on a message reaches the model as context at the next turn, and a react_message tool puts a reaction on the user's latest message."
 author: sandstorm12
 license: MIT

@@ -36,6 +36,15 @@ def load(name):
 
 
 ORIGIN = SessionOrigin(platform="telegram", chat_id="555", chat_type="dm", thread_id="", user_id="9", user_name="u")
+ORIGIN_B = SessionOrigin(platform="telegram", chat_id="777", chat_type="dm", thread_id="", user_id="9", user_name="u")
+ORIGIN_TOPIC_A = SessionOrigin(platform="telegram", chat_id="900", chat_type="group", thread_id="42", user_id="9", user_name="u")
+ORIGIN_TOPIC_B = SessionOrigin(platform="telegram", chat_id="900", chat_type="group", thread_id="43", user_id="9", user_name="u")
+
+
+def turn_in(session_id):
+    return TurnInput(
+        session_id=session_id, platform="telegram", user_message="hi",
+        conversation_history=[], is_first_turn=False)
 
 
 def test_reactions():
@@ -71,6 +80,100 @@ def test_reactions():
         assert http.calls[0]["json"]["message_id"] == 1001
         res2 = host.call_tool("react_message", {"emoji": "👍", "back": 5})
         print("tool back=5:", res2)
+
+
+def test_two_chats():
+    plugin = load("telegram-reactions")
+    http = FakeHttp()
+    fs = FakeServices(
+        secrets={"TELEGRAM_BOT_TOKEN": "123:abc"},
+        session=FakeSession("s1", key="k1", origin=ORIGIN),
+        http=http,
+    )
+    with TestHost(plugin, services=fs) as host_a:
+        host_a.fire_hook(gateway.admitted, Admitted(
+            session_key="k1", platform="telegram",
+            source_view={"chat_id": "555"}, message_id="1001", text="hello there"))
+        host_a.fire_hook(gateway.platform_event, PlatformEvent(
+            platform="telegram", event_type="reaction",
+            payload_view={"chat_id": "555", "message_id": "1002", "emojis": ["❤️"]}))
+        fs.session = FakeSession("s2", key="k2", origin=ORIGIN_B)
+        with TestHost(plugin, services=fs) as host_b:
+            host_b.fire_hook(gateway.admitted, Admitted(
+                session_key="k2", platform="telegram",
+                source_view={"chat_id": "777"}, message_id="2001", text="other secret"))
+            host_b.fire_hook(gateway.platform_event, PlatformEvent(
+                platform="telegram", event_type="reaction",
+                payload_view={"chat_id": "777", "message_id": "2002", "emojis": ["👍"]}))
+            out_b = host_b.fire_hook(turn.before_start, turn_in("s2"))
+            print("chat B:", out_b)
+            assert out_b and "👍" in out_b[0]["context"] and "other secret" in out_b[0]["context"]
+            assert "❤️" not in out_b[0]["context"] and "hello there" not in out_b[0]["context"]
+            out_a = host_a.fire_hook(turn.before_start, turn_in("s1"))
+            print("chat A:", out_a)
+            assert out_a and "❤️" in out_a[0]["context"] and "hello there" in out_a[0]["context"]
+            assert "👍" not in out_a[0]["context"] and "other secret" not in out_a[0]["context"]
+            assert host_a.fire_hook(turn.before_start, turn_in("s1")) == [None]
+            assert host_b.fire_hook(turn.before_start, turn_in("s2")) == [None]
+
+
+def test_reaction_limit():
+    plugin = load("telegram-reactions")
+    http = FakeHttp()
+    fs = FakeServices(
+        secrets={"TELEGRAM_BOT_TOKEN": "123:abc"},
+        settings={"max_context_rows": 1},
+        session=FakeSession("s1", key="k1", origin=ORIGIN),
+        http=http,
+    )
+    with TestHost(plugin, services=fs) as host:
+        host.fire_hook(gateway.admitted, Admitted(
+            session_key="k1", platform="telegram",
+            source_view={"chat_id": "555"}, message_id="1001", text="hello there"))
+        for mid, emoji in (("1002", "❤️"), ("1003", "😂")):
+            host.fire_hook(gateway.platform_event, PlatformEvent(
+                platform="telegram", event_type="reaction",
+                payload_view={"chat_id": "555", "message_id": mid, "emojis": [emoji]}))
+        out1 = host.fire_hook(turn.before_start, turn_in("s1"))
+        print("limit 1:", out1)
+        assert out1 and "❤️" in out1[0]["context"] and "😂" not in out1[0]["context"]
+        out2 = host.fire_hook(turn.before_start, turn_in("s1"))
+        print("limit 2:", out2)
+        assert out2 and "😂" in out2[0]["context"] and "❤️" not in out2[0]["context"]
+        assert host.fire_hook(turn.before_start, turn_in("s1")) == [None]
+
+
+def test_reaction_topics():
+    plugin = load("telegram-reactions")
+    http = FakeHttp()
+    fs = FakeServices(
+        secrets={"TELEGRAM_BOT_TOKEN": "123:abc"},
+        session=FakeSession("s1", key="k1", origin=ORIGIN_TOPIC_A),
+        http=http,
+    )
+    with TestHost(plugin, services=fs) as host_a:
+        host_a.fire_hook(gateway.admitted, Admitted(
+            session_key="k1", platform="telegram",
+            source_view={"chat_id": "900", "thread_id": "42"}, message_id="3001", text="in topic 42"))
+        host_a.fire_hook(gateway.platform_event, PlatformEvent(
+            platform="telegram", event_type="reaction",
+            payload_view={"chat_id": "900", "message_id": "3002", "thread_id": None, "emojis": ["❤️"]}))
+        fs.session = FakeSession("s2", key="k2", origin=ORIGIN_TOPIC_B)
+        with TestHost(plugin, services=fs) as host_b:
+            host_b.fire_hook(gateway.admitted, Admitted(
+                session_key="k2", platform="telegram",
+                source_view={"chat_id": "900", "thread_id": "43"}, message_id="3101", text="in topic 43"))
+            host_b.fire_hook(gateway.platform_event, PlatformEvent(
+                platform="telegram", event_type="reaction",
+                payload_view={"chat_id": "900", "message_id": "3102", "thread_id": None, "emojis": ["👍"]}))
+            out_b = host_b.fire_hook(turn.before_start, turn_in("s2"))
+            print("topic B:", out_b)
+            assert out_b and "👍" in out_b[0]["context"] and "in topic 43" in out_b[0]["context"]
+            assert "❤️" not in out_b[0]["context"] and "in topic 42" not in out_b[0]["context"]
+            out_a = host_a.fire_hook(turn.before_start, turn_in("s1"))
+            print("topic A:", out_a)
+            assert out_a and "❤️" in out_a[0]["context"] and "in topic 42" in out_a[0]["context"]
+            assert "👍" not in out_a[0]["context"] and "in topic 43" not in out_a[0]["context"]
 
 
 def test_bubble():
@@ -116,5 +219,8 @@ def test_bubble():
 
 
 test_reactions()
+test_two_chats()
+test_reaction_limit()
+test_reaction_topics()
 test_bubble()
 print("ALL OK")
