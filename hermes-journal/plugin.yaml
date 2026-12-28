@@ -1,0 +1,17 @@
+name: hermes-journal
+version: 0.1.0
+description: "Daily journal: one Markdown note per day from the profile's stored sessions (journal_recap tool) — read-only over the session store, one local file, no network."
+author: sandstorm12
+license: MIT
+homepage: https://github.com/sandstorm12/hermes-plugins/tree/main/hermes-journal
+manifest_version: 2
+api_version: 1
+requires_hermes: ">=1.1.0"
+tags: [journal, recap, sessions, daily]
+config_schema:
+  directory:
+    type: str
+    default: ""
+    description: "Folder for the daily notes (default: the plugin's data dir / journal)"
+provides_tools:
+  - journal_recap

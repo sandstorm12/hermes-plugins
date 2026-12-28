@@ -325,6 +325,45 @@ def test_bubble():
         assert "deleteMessage" in names
 
 
+class _FakeSessions:
+    def __init__(self, items):
+        self.items = list(items)
+
+    def list(self, **kw):
+        return tuple(self.items)[: int(kw.get("limit", 20))]
+
+
+def test_research_kit():
+    plugin = load("research-paper-kit")
+    names = {e.name for e in plugin.extensions}
+    print("research-kit skills:", sorted(names))
+    assert names == {"paper-submission-review", "overleaf-venue-conversion",
+                     "paper-revision-planning", "related-work", "ablation-planner"}
+
+
+def test_journal():
+    import datetime as _dt
+    from hermes_sdk.services import SessionInfo
+    plugin = load("hermes-journal")
+    now = _dt.datetime.now().timestamp()
+    s1 = SessionInfo("s1", "cli", "Build plugins for hermes market", "m", now - 3600, now - 1800, 12, 3)
+    s2 = SessionInfo("s2", "cron", None, "m", now - 3000, now - 2900, 4, 1, preview="PR 176779 watcher")
+    s3 = SessionInfo("old", "cli", "three days ago", "m", now - 3 * 86400, now - 3 * 86400, 9, 0)
+    fs = FakeServices(sessions=_FakeSessions([s1, s2, s3]))
+    with TestHost(plugin, services=fs) as host:
+        res = host.call_tool("journal_recap", {})
+        print("journal:", {k: res.get(k) for k in ("date", "sessions", "path")})
+        assert res["sessions"] == 2
+        assert "Build plugins for hermes market" in res["markdown"]
+        assert "PR 176779 watcher" in res["markdown"]
+        assert "three days ago" not in res["markdown"]
+        assert Path(res["path"]).is_file()
+        res2 = host.call_tool("journal_recap", {"write": False})
+        assert "markdown" in res2 and "path" not in res2
+        bad = host.call_tool("journal_recap", {"date": "nope"})
+        print("bad date:", bad)
+
+
 test_reactions()
 test_two_chats()
 test_reaction_limit()
@@ -332,4 +371,6 @@ test_reaction_topics()
 test_reaction_forum_unknown_target()
 test_reaction_expiry()
 test_bubble()
+test_research_kit()
+test_journal()
 print("ALL OK")
