@@ -36,6 +36,16 @@ def load(name):
     return mod.plugin
 
 
+def load_pkg(name):
+    spec = importlib.util.spec_from_file_location(
+        name.replace("-", "_"), ROOT / name / "__init__.py",
+        submodule_search_locations=[str(ROOT / name)])
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
 ORIGIN = SessionOrigin(platform="telegram", chat_id="555", chat_type="dm", thread_id="", user_id="9", user_name="u")
 ORIGIN_B = SessionOrigin(platform="telegram", chat_id="777", chat_type="dm", thread_id="", user_id="9", user_name="u")
 ORIGIN_TOPIC_A = SessionOrigin(platform="telegram", chat_id="900", chat_type="group", thread_id="42", user_id="9", user_name="u")
@@ -364,6 +374,50 @@ def test_journal():
         print("bad date:", bad)
 
 
+def test_kiln():
+    mod = load_pkg("kiln")
+    if mod.core.check_systemd():
+        print("kiln: skipped (no systemd --user session)")
+        return
+    mod.MIN_EVERY = 1
+    fs = FakeServices(session=FakeSession("s1", key="k1", origin=ORIGIN))
+    with TestHost(mod.plugin, services=fs) as host:
+        res = host.call_tool("kiln_start", {
+            "command": "for i in 1 2 3 4; do echo step $i; sleep 1; done",
+            "name": "run1", "workdir": "/tmp", "every": 1})
+        print("kiln start:", res["unit"], res["state"])
+        assert res["state"] == "running"
+        time.sleep(1.2)
+        posts = list(fs.session.posts.values())
+        print("kiln posts:", posts)
+        assert any("⏳" in p and "run1" in p for p in posts), posts
+        for _ in range(40):
+            st = host.call_tool("kiln_status", {"name": "run1"})
+            if st["state"] == "done":
+                break
+            time.sleep(0.2)
+        print("kiln status:", st["state"], st["exit_code"])
+        assert st["state"] == "done" and st["exit_code"] == 0, st
+        time.sleep(1.2)
+        posts = list(fs.session.posts.values())
+        assert any(p.startswith("✓ run1") for p in posts), posts
+        lg = host.call_tool("kiln_log", {"name": "run1"})
+        assert "step 4" in lg["text"]
+        host.call_tool("kiln_start", {"command": "sleep 30", "name": "run2",
+                                      "workdir": "/tmp", "every": 1})
+        host.call_tool("kiln_stop", {"name": "run2"})
+        time.sleep(1.2)
+        st2 = host.call_tool("kiln_status", {"name": "run2"})
+        print("kiln stopped:", st2["state"], st2["stopped"])
+        assert st2["state"] == "done" and st2["stopped"]
+        assert host.call_tool("kiln_list", {})["jobs"] == []
+    import tempfile
+    tmp = Path(tempfile.mkdtemp(prefix="kiln-test-")) / "progress.log"
+    tmp.write_text("one\n 10%|#  | 1/10\r 50%|## | 5/10 [00:05]\r", encoding="utf-8")
+    print("kiln last_line:", mod.core.last_line(str(tmp)))
+    assert "5/10" in mod.core.last_line(str(tmp))
+
+
 test_reactions()
 test_two_chats()
 test_reaction_limit()
@@ -373,4 +427,5 @@ test_reaction_expiry()
 test_bubble()
 test_research_kit()
 test_journal()
+test_kiln()
 print("ALL OK")
