@@ -6,6 +6,7 @@ Run with Hermes's own Python, e.g.:
 """
 import importlib.util
 import json as _json
+import sqlite3
 import sys
 import time
 from pathlib import Path
@@ -157,7 +158,7 @@ def test_reaction_topics():
             source_view={"chat_id": "900", "thread_id": "42"}, message_id="3001", text="in topic 42"))
         host_a.fire_hook(gateway.platform_event, PlatformEvent(
             platform="telegram", event_type="reaction",
-            payload_view={"chat_id": "900", "message_id": "3002", "thread_id": None, "emojis": ["❤️"]}))
+            payload_view={"chat_id": "900", "message_id": "3001", "thread_id": None, "emojis": ["❤️"]}))
         fs.session = FakeSession("s2", key="k2", origin=ORIGIN_TOPIC_B)
         with TestHost(plugin, services=fs) as host_b:
             host_b.fire_hook(gateway.admitted, Admitted(
@@ -165,7 +166,7 @@ def test_reaction_topics():
                 source_view={"chat_id": "900", "thread_id": "43"}, message_id="3101", text="in topic 43"))
             host_b.fire_hook(gateway.platform_event, PlatformEvent(
                 platform="telegram", event_type="reaction",
-                payload_view={"chat_id": "900", "message_id": "3102", "thread_id": None, "emojis": ["👍"]}))
+                payload_view={"chat_id": "900", "message_id": "3101", "thread_id": None, "emojis": ["👍"]}))
             out_b = host_b.fire_hook(turn.before_start, turn_in("s2"))
             print("topic B:", out_b)
             assert out_b and "👍" in out_b[0]["context"] and "in topic 43" in out_b[0]["context"]
@@ -174,6 +175,112 @@ def test_reaction_topics():
             print("topic A:", out_a)
             assert out_a and "❤️" in out_a[0]["context"] and "in topic 42" in out_a[0]["context"]
             assert "👍" not in out_a[0]["context"] and "in topic 43" not in out_a[0]["context"]
+
+
+def test_reaction_forum_unknown_target():
+    """A reaction on a message that was not admitted is skipped in a forum chat;
+    an admitted target is attributed only to its own topic."""
+    plugin = load("telegram-reactions")
+    http = FakeHttp()
+    fs = FakeServices(
+        secrets={"TELEGRAM_BOT_TOKEN": "123:abc"},
+        session=FakeSession("s1", key="k1", origin=ORIGIN_TOPIC_A),
+        http=http,
+    )
+    with TestHost(plugin, services=fs) as host_a:
+        host_a.fire_hook(gateway.admitted, Admitted(
+            session_key="k1", platform="telegram",
+            source_view={"chat_id": "900", "thread_id": "42"}, message_id="3001", text="in topic 42"))
+        host_a.fire_hook(gateway.platform_event, PlatformEvent(
+            platform="telegram", event_type="reaction",
+            payload_view={"chat_id": "900", "message_id": "3001", "thread_id": None, "emojis": ["❤️"]}))
+        fs.session = FakeSession("s2", key="k2", origin=ORIGIN_TOPIC_B)
+        with TestHost(plugin, services=fs) as host_b:
+            host_b.fire_hook(gateway.admitted, Admitted(
+                session_key="k2", platform="telegram",
+                source_view={"chat_id": "900", "thread_id": "43"}, message_id="3101", text="in topic 43"))
+            # 3001 belongs to topic 42 but sits before 3101: an interleaved reply
+            # must not pull this reaction into topic 43. It stays in topic 42.
+            # 3500 was never admitted: the event is uncertain and skipped.
+            host_b.fire_hook(gateway.platform_event, PlatformEvent(
+                platform="telegram", event_type="reaction",
+                payload_view={"chat_id": "900", "message_id": "3500", "thread_id": None, "emojis": ["🔥"]}))
+            out_b = host_b.fire_hook(turn.before_start, turn_in("s2"))
+            print("forum unknown target B:", out_b)
+            assert out_b == [None], out_b
+            out_a = host_a.fire_hook(turn.before_start, turn_in("s1"))
+            print("forum unknown target A:", out_a)
+            assert out_a and "❤️" in out_a[0]["context"] and "in topic 42" in out_a[0]["context"]
+            assert "🔥" not in out_a[0]["context"]
+
+
+def test_reaction_expiry():
+    """Expired excerpts are never quoted and expired reactions are never shown;
+    expiry is enforced on reads and reaches chats with no new activity."""
+    plugin = load("telegram-reactions")
+    http = FakeHttp()
+    fs = FakeServices(
+        secrets={"TELEGRAM_BOT_TOKEN": "123:abc"},
+        session=FakeSession("s1", key="k1", origin=ORIGIN),
+        http=http,
+    )
+    with TestHost(plugin, services=fs) as host:
+        host.fire_hook(gateway.admitted, Admitted(
+            session_key="k1", platform="telegram",
+            source_view={"chat_id": "555"}, message_id="1001", text="old excerpt"))
+        for emoji in ("❤️", "😂"):
+            host.fire_hook(gateway.platform_event, PlatformEvent(
+                platform="telegram", event_type="reaction",
+                payload_view={"chat_id": "555", "message_id": "1001", "emojis": [emoji]}))
+        db = fs.data_dir / "reactions.sqlite3"
+        con = sqlite3.connect(str(db))
+        con.execute("update admitted set ts=? where message_id=1001", (time.time() - 8 * 24 * 3600,))
+        con.commit()
+        con.close()
+        out = host.fire_hook(turn.before_start, turn_in("s1"))
+        print("expired excerpt:", out)
+        assert out and "❤️" in out[0]["context"] and "😂" in out[0]["context"]
+        assert "old excerpt" not in out[0]["context"]
+        # a fresh unseen reaction aged past 14 days before its turn is not shown
+        host.fire_hook(gateway.platform_event, PlatformEvent(
+            platform="telegram", event_type="reaction",
+            payload_view={"chat_id": "555", "message_id": "1001", "emojis": ["😮"]}))
+        con = sqlite3.connect(str(db))
+        con.execute("update reactions set ts=? where emojis='😮'", (time.time() - 15 * 24 * 3600,))
+        con.commit()
+        con.close()
+        assert host.fire_hook(turn.before_start, turn_in("s1")) == [None]
+    # an idle chat's expired rows are swept when the plugin touches another chat
+    fs2 = FakeServices(
+        secrets={"TELEGRAM_BOT_TOKEN": "123:abc"},
+        session=FakeSession("s1", key="k1", origin=ORIGIN),
+        http=http,
+    )
+    with TestHost(plugin, services=fs2) as host_a:
+        host_a.fire_hook(gateway.admitted, Admitted(
+            session_key="k1", platform="telegram",
+            source_view={"chat_id": "555"}, message_id="1005", text="idle secret"))
+        host_a.fire_hook(gateway.platform_event, PlatformEvent(
+            platform="telegram", event_type="reaction",
+            payload_view={"chat_id": "555", "message_id": "1005", "emojis": ["👍"]}))
+        db2 = fs2.data_dir / "reactions.sqlite3"
+        con = sqlite3.connect(str(db2))
+        con.execute("update admitted set ts=?", (time.time() - 8 * 24 * 3600,))
+        con.execute("update reactions set ts=?", (time.time() - 15 * 24 * 3600,))
+        con.commit()
+        con.close()
+        fs2.session = FakeSession("s2", key="k2", origin=ORIGIN_B)
+        with TestHost(plugin, services=fs2) as host_b:
+            host_b.fire_hook(gateway.admitted, Admitted(
+                session_key="k2", platform="telegram",
+                source_view={"chat_id": "777"}, message_id="2001", text="new chat"))
+            con = sqlite3.connect(str(db2))
+            texts = con.execute("select text from admitted where chat_id='555'").fetchall()
+            rxns = con.execute("select count(*) from reactions where chat_id='555'").fetchone()[0]
+            con.close()
+            print("idle chat after other-chat hook:", texts, rxns)
+            assert texts == [(None,)], texts
+            assert rxns == 0, rxns
 
 
 def test_bubble():
@@ -222,5 +329,7 @@ test_reactions()
 test_two_chats()
 test_reaction_limit()
 test_reaction_topics()
+test_reaction_forum_unknown_target()
+test_reaction_expiry()
 test_bubble()
 print("ALL OK")
