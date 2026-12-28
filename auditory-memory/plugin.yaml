@@ -1,0 +1,45 @@
+name: auditory-memory
+version: 0.1.0
+description: "Auditory memory — remember recordings with their transcript, speakers, sounds and place, and recall them later (local speech-to-text, local speaker recognition, main-model tagging)."
+author: sandstorm12
+license: MIT
+homepage: https://github.com/sandstorm12/hermes-plugins/tree/main/auditory-memory
+manifest_version: 2
+api_version: 1
+requires_hermes: ">=1.1.0"
+platforms: [linux, macos, windows]
+tags: [auditory-memory, audio, recordings, voice, speakers, transcript, sound]
+python_dependencies:
+  - "onnxruntime>=1.20,<2"
+  - "faster-whisper>=1.2,<2"
+  - "sherpa-onnx>=1.12,<3"
+config_schema:
+  scan_dirs: {type: list, default: [], description: "Extra directories scanned for new audio files (e.g. a voice-memo or recordings folder); the profile's inbound audio cache (Telegram voice notes) is always scanned"}
+  scan_recursive: {type: bool, default: true, description: "Recurse into subdirectories of scan_dirs"}
+  transcribe: {type: bool, default: true, description: "Transcribe speech locally with faster-whisper (needs the whisper model)"}
+  whisper_model: {type: str, default: "base", description: "faster-whisper model name: tiny | base | small | medium | large-v3 | turbo"}
+  whisper_language: {type: str, default: "", description: "Language code for transcription (e.g. en); blank auto-detects"}
+  speaker_recognition: {type: bool, default: true, description: "Split recordings by speaker and match voices to people (needs the speaker models)"}
+  speaker_threshold: {type: float, default: 0.5, description: "Cosine similarity needed to match (or merge) a speaker's voice with a person"}
+  store_unknown_speakers: {type: bool, default: true, description: "Keep unmatched speakers, unnamed, for later naming"}
+  sound_tags: {type: bool, default: true, description: "Label sound events locally (AudioSet tagging model)"}
+  sound_min_prob: {type: float, default: 0.3, description: "Lowest probability kept for a sound event"}
+  auto_tag: {type: bool, default: true, description: "Caption and tag new recordings in the background with the main model"}
+  tag_max_per_min: {type: float, default: 2.0, description: "Most tagging calls per minute"}
+  embeddings: {type: bool, default: false, description: "Semantic search: embed transcripts/captions and match queries by meaning"}
+  embed_url: {type: str, default: "http://127.0.0.1:11434/v1/embeddings", description: "OpenAI-compatible embeddings endpoint"}
+  embed_model: {type: str, default: "bge-m3", description: "Embedding model name"}
+  embed_min_score: {type: float, default: 0.35, description: "Minimum cosine similarity for a semantic hit"}
+provides_tools:
+  - audio_last_heard
+  - audio_name_voice
+  - audio_person
+  - audio_place
+  - audio_remember
+  - audio_search
+  - audio_show
+  - audio_summary
+  - audio_tag
+  - audio_timeline
+provides_hooks:
+  - pre_llm_call
