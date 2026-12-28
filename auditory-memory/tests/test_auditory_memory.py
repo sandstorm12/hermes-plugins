@@ -448,3 +448,32 @@ def test_status_reports_missing_models(tmp_path):
             assert st["models_ready"] == {"whisper": False, "speakers": False, "sounds": False}
 
     asyncio.run(scenario())
+
+
+def test_voice_match_uses_the_person_centroid():
+    """Two prints of one voice at cosine 0.4 (under the old 0.5 match) still match by centroid."""
+    import sqlite3
+
+    import numpy as np
+
+    mod = _load()
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.execute("CREATE TABLE speakers (id INTEGER PRIMARY KEY, person_id INTEGER, embedding BLOB)")
+    e1 = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    e2 = np.array([0.4, math.sqrt(1 - 0.4 * 0.4), 0.0], dtype=np.float32)
+    other = np.array([0.0, 0.0, 1.0], dtype=np.float32)
+    for pid, vec in ((1, e1), (1, e2), (2, other)):
+        conn.execute(
+            "INSERT INTO speakers (person_id, embedding) VALUES (?, ?)",
+            (pid, mod.voices.embedding_to_blob(vec)),
+        )
+    refs = mod.tagging._speaker_refs(conn)
+    assert len(refs) == 2                      # one reference per person, not per print
+    assert float(e1 @ e2) < 0.5                # the two clips alone would miss the old threshold
+    mid = e1 + e2
+    mid = mid / np.linalg.norm(mid)            # a new clip near the centroid
+    match = mod.voices.best_match(mid, refs, 0.5)
+    assert match is not None and match[0] == 1 and match[1] > 0.5
+    far = mod.voices.best_match(e2, refs, 0.99)
+    assert far is None                         # 0.99 stays above even the centroid match

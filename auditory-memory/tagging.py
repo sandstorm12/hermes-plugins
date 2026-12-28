@@ -205,13 +205,30 @@ def _stage_transcribe(services, recording_id: int) -> None:
 # ── stage: diarize ──────────────────────────────────────────────────────────
 
 def _speaker_refs(conn) -> list[tuple[int, object]]:
-    refs = []
+    """One reference per person: the normalized centroid of all their named speaker embeddings.
+
+    A single clip's print varies with recording conditions (same-voice cosines 0.24-0.47 in the
+    field), so each clip alone sits under the 0.5 threshold; the centroid of a person's prints
+    was 0.70-0.81 to each of their clips and ~0.1 to other voices.
+    """
+    import numpy as np
+
+    by_person: dict[int, list] = {}
     for row in conn.execute(
         "SELECT person_id, embedding FROM speakers WHERE person_id IS NOT NULL AND embedding IS NOT NULL"
     ):
         vec = voices.blob_to_embedding(row["embedding"])
         if vec is not None:
-            refs.append((int(row["person_id"]), vec))
+            by_person.setdefault(int(row["person_id"]), []).append(vec)
+    refs = []
+    for person_id, vecs in by_person.items():
+        if len(vecs) == 1:
+            refs.append((person_id, vecs[0]))
+            continue
+        centroid = np.mean(np.stack(vecs), axis=0)
+        norm = float(np.linalg.norm(centroid))
+        if norm > 1e-12:
+            refs.append((person_id, centroid / norm))
     return refs
 
 
@@ -241,7 +258,7 @@ def _stage_diarize(services, recording_id: int) -> None:
 
         kept = []
         for cluster in clusters:
-            match = voices.best_match(cluster["embedding"], refs, settings.speaker_threshold)
+            match = voices.best_match(cluster["embedding"], refs, settings.match_threshold)
             person_id = match[0] if match else None
             if person_id is None and not settings.store_unknown_speakers and cluster["embedding"] is not None:
                 continue

@@ -65,7 +65,8 @@ Read from `plugins.entries.auditory-memory.settings` (see `hermes plugins config
 | `whisper_model` | `base` | faster-whisper model name: tiny, base, small, medium, large-v3, turbo |
 | `whisper_language` | `""` | language code for transcription (e.g. `en`); blank auto-detects |
 | `speaker_recognition` | `true` | split recordings by speaker and match voices to people (needs the speaker models) |
-| `speaker_threshold` | `0.5` | cosine similarity needed to match (or merge) a voice with a person |
+| `speaker_threshold` | `0.5` | cosine similarity needed to merge two speaker clusters of one recording |
+| `match_threshold` | `0.3` | cosine similarity needed to match a speaker to a known person's voiceprint centroid |
 | `store_unknown_speakers` | `true` | keep unmatched speakers (unnamed) for later naming |
 | `sound_tags` | `true` | label sound events locally (AudioSet tagging model) |
 | `sound_min_prob` | `0.3` | lowest probability kept for a sound event |
@@ -104,7 +105,7 @@ processing failed).
     `segments`; silence-only audio gets `has_speech: false`.
   - Diarize: sherpa-onnx offline speaker diarization (pyannote segmentation 3.0 + 3D-Speaker
     CAM++ embeddings), clusters merged by voice similarity, one embedding per speaker; each
-    speaker is matched to known voiceprints (cosine ≥ `speaker_threshold`), and each
+    speaker is matched to the centroid of each person's named voiceprints (cosine ≥ `match_threshold`), and each
     transcript segment takes the speaker of the turn it overlaps most.
   - Tag: AudioSet sound events (zipformer-small, int8) locally, then one
     `services.llm.structured(...)` call (task=None, the profile's main model) for caption,

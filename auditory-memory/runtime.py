@@ -50,6 +50,7 @@ DEFAULTS: dict[str, object] = {
     "whisper_language": "",
     "speaker_recognition": True,
     "speaker_threshold": 0.5,
+    "match_threshold": 0.3,
     "store_unknown_speakers": True,
     "sound_tags": True,
     "sound_min_prob": 0.3,
@@ -129,6 +130,13 @@ class Settings:
             return float(self._get("speaker_threshold"))
         except (TypeError, ValueError):
             return 0.5
+
+    @property
+    def match_threshold(self) -> float:
+        try:
+            return float(self._get("match_threshold"))
+        except (TypeError, ValueError):
+            return 0.3
 
     @property
     def store_unknown_speakers(self) -> bool:

@@ -20,7 +20,8 @@ config_schema:
   whisper_model: {type: str, default: "base", description: "faster-whisper model name: tiny | base | small | medium | large-v3 | turbo"}
   whisper_language: {type: str, default: "", description: "Language code for transcription (e.g. en); blank auto-detects"}
   speaker_recognition: {type: bool, default: true, description: "Split recordings by speaker and match voices to people (needs the speaker models)"}
-  speaker_threshold: {type: float, default: 0.5, description: "Cosine similarity needed to match (or merge) a speaker's voice with a person"}
+  speaker_threshold: {type: float, default: 0.5, description: "Cosine similarity needed to merge two speaker clusters of one recording"}
+  match_threshold: {type: float, default: 0.3, description: "Cosine similarity needed to match a speaker to a known person's voiceprint centroid; same-voice clips score 0.24-0.47 against each other, the centroid 0.70-0.81"}
   store_unknown_speakers: {type: bool, default: true, description: "Keep unmatched speakers, unnamed, for later naming"}
   sound_tags: {type: bool, default: true, description: "Label sound events locally (AudioSet tagging model)"}
   sound_min_prob: {type: float, default: 0.3, description: "Lowest probability kept for a sound event"}
